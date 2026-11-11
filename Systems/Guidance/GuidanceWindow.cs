@@ -142,6 +142,7 @@ namespace PowerCellStudio
             {
                 if (_state == State.Opened) yield break;
                 time += Time.unscaledDeltaTime;
+                yield return null;
             }
             _state = State.CanClose;
             CloseUI(null);

@@ -17,6 +17,10 @@ namespace LinkState
         private bool _inited;
         private Func<T, int> _initCondition;
         private bool _doExecute;
+        private bool _updating;
+        private bool _changingState;
+        private bool _disposed;
+        private int _version;
 
         /// <summary>
         /// Initializes a new instance of the LinkStateMachine.
@@ -67,19 +71,18 @@ namespace LinkState
         /// 当前状态机实例。</returns>
         public LinkStateMachine<T> SetEntry(Func<T, int> initConditionFunc)
         {
+            if (_disposed) return this;
+            var wasRunning = _inExecution;
+            Stop();
+            if (_disposed) return this;
             _initCondition = initConditionFunc;
-            _inited = false;
+            if (wasRunning) Start();
             return this;
         }
 
         private bool ChechIndex(int index)
         {
-            if (index < 0 || index > _statesTransition.Length - 1)
-            {
-                LinkLogger.LogError($"index out of state range, got index = {index}, set range = [0, {_statesTransition.Length - 1}]");
-                return false;
-            }
-            return true;
+            return VerifyIndex(index);
         }
 
         /// <summary>
@@ -226,7 +229,7 @@ namespace LinkState
         /// </summary>
         public void Start()
         {
-            if (_statesTransition == null) return;
+            if (_disposed || _statesTransition == null || _inExecution) return;
             foreach (var triggers in _statesTransition)
             {
                 if (triggers == null) continue;
@@ -234,31 +237,34 @@ namespace LinkState
                 {
                     if (a == null) return -1;
                     if (b == null) return 1;
-                    if (a.Priority == b.Priority) return 0;
-                    return a.Priority > b.Priority ? -1 : 1;
+                    return a.Priority.CompareTo(b.Priority);
                 } );
             }
             _inExecution = true;
         }
         
         /// <summary>
-        /// Stops the state machine execution.
-        /// 停止状态机执行。
+        /// 停止执行并退出当前状态；再次启动后重新计算入口状态。
+        /// Stops execution and exits the current state; starting again reevaluates the entry.
         /// </summary>
         public void Stop()
         {
-            if (_inExecution && _inited)
-            {
-                InvokeExit(_currentStateIndex);
-            }
+            var shouldExit = _inited;
             _inExecution = false;
+            _inited = false;
+            _version++;
+            if (shouldExit) InvokeExit(_currentStateIndex);
         }
         
         /// <summary>
-        /// Restarts the state machine execution.
-        /// 重新启动状态机执行。
+        /// 退出当前状态并恢复运行；下一次更新重新计算入口状态。
+        /// Exits the current state and resumes execution, evaluating the entry on the next update.
         /// </summary>
-        public void Restart() { _inited = false; }
+        public void Restart()
+        {
+            Stop();
+            Start();
+        }
 
         /// <summary>
         /// Updates the state machine with a delta time.
@@ -268,32 +274,48 @@ namespace LinkState
         /// 更新的时间差。</param>
         public void Update(float deltaTime)
         {
-            if (!_inExecution) return;
-            if (!_inited)
+            if (!_inExecution || _updating || _changingState || _disposed) return;
+            _updating = true;
+            try
             {
-                ChangeState(_initCondition?.Invoke(_owner) ?? 0, false);
-                _inited = true;
-            }
-            if (!VerifyIndex(_currentStateIndex)) return;
-            if (_doExecute && _statesExecute[_currentStateIndex] != null)
-            {
-                _statesExecute[_currentStateIndex].Execute(_owner, deltaTime);
-            }
+                var version = _version;
+                if (!_inited)
+                {
+                    var initialState = _initCondition?.Invoke(_owner) ?? 0;
+                    if (version != _version || !_inExecution) return;
+                    if (!ChangeState(initialState, false)) return;
+                }
+                version = _version;
+                if (_doExecute)
+                {
+                    _statesExecute[_currentStateIndex]?.Execute(_owner, deltaTime);
+                    if (version != _version || !_inExecution) return;
+                }
 
-            var triggers = _statesTransition[_currentStateIndex];
-            if (triggers == null) return;
-            for (var i = 0; i < triggers.Count; i++)
+                var triggers = _statesTransition[_currentStateIndex];
+                if (triggers == null) return;
+                for (var i = 0; i < triggers.Count; i++)
+                {
+                    var trigger = triggers[i];
+                    var matched = trigger.Check(_owner);
+                    if (version != _version || _disposed) return;
+                    if (!matched) continue;
+                    var nextState = trigger.DoTransfer(_owner);
+                    if (version != _version || _disposed) return;
+                    ChangeState(nextState, true);
+                    break;
+                }
+            }
+            finally
             {
-                var trigger = triggers[i];
-                if (!trigger.Check(_owner)) continue;
-                ChangeState(trigger.DoTransfer(_owner), true);
-                break;
+                _updating = false;
             }
         }
 
         /// <summary>
         /// Updates the state machine manually by specifying a state and delta time.
-        /// 手动更新状态机，通过指定状态和增量时间。
+        /// 手动切换状态；仅在运行中执行更新。更新或切换回调中的嵌套调用被忽略。
+        /// Nested calls during updates or transitions are ignored; execution requires a running machine.
         /// </summary>
         /// <param name="state">The state to update to.
         /// 要更新到的状态。</param>
@@ -301,32 +323,38 @@ namespace LinkState
         /// 更新的时间差。</param>
         public void UpdateManually(int state, float dt)
         {
-            if (!VerifyIndex(state)) return;
-            if (!_inited)
-            {
-                _inited = true;
-            }
-            ChangeState(state, _inExecution || _inited);
-            Update(dt);
+            if (_changingState || _updating) return;
+            if (ChangeState(state, true)) Update(dt);
         }
 
-        private void ChangeState(int nextStateIndex, bool invokeExit)
+        private bool ChangeState(int nextStateIndex, bool invokeExit)
         {
-            if (!VerifyIndex(nextStateIndex)) return;
+            if (_changingState || !VerifyIndex(nextStateIndex)) return false;
+            if (_inited && _currentStateIndex == nextStateIndex) return true;
 
-            var previousStateIndex = _currentStateIndex;
-            var hasPreviousState = _inited && VerifyIndex(previousStateIndex);
-            if (hasPreviousState && invokeExit && previousStateIndex != nextStateIndex)
+            _changingState = true;
+            var version = ++_version;
+            try
             {
-                InvokeExit(previousStateIndex);
+                var previousStateIndex = _currentStateIndex;
+                var hasPreviousState = _inited;
+                _inited = false;
+                if (hasPreviousState && invokeExit)
+                {
+                    InvokeExit(previousStateIndex);
+                    if (version != _version || _disposed) return false;
+                }
+
+                _currentStateIndex = nextStateIndex;
+                _owner.StateIndex = nextStateIndex;
+                if (version != _version || _disposed) return false;
+                _inited = true;
+                InvokeEnter(nextStateIndex);
+                return version == _version && !_disposed && _inited;
             }
-
-            _currentStateIndex = nextStateIndex;
-            _owner.StateIndex = _currentStateIndex;
-
-            if (!hasPreviousState || previousStateIndex != nextStateIndex)
+            finally
             {
-                InvokeEnter(_currentStateIndex);
+                _changingState = false;
             }
         }
 
@@ -350,6 +378,7 @@ namespace LinkState
         /// 如果索引有效则为真，否则为假。</returns>
         private bool VerifyIndex(int index)
         {
+            if (_disposed || _statesTransition == null) return false;
             if (index < 0 || index > _statesTransition.Length - 1)
             {
                 LinkLogger.LogError(
@@ -365,18 +394,21 @@ namespace LinkState
         /// </summary>
         public void Dispose()
         {
-            if (_inExecution && _inited && VerifyIndex(_currentStateIndex))
+            if (_disposed) return;
+            _disposed = true;
+            try
             {
-                InvokeExit(_currentStateIndex);
+                Stop();
             }
-            _inExecution = false;
-            _inited = false;
-            _owner = null;
-            _statesTransition = null;
-            _statesExecute = null;
-            _statesEnter = null;
-            _statesExit = null;
-            
+            finally
+            {
+                _initCondition = null;
+                _owner = null;
+                _statesTransition = null;
+                _statesExecute = null;
+                _statesEnter = null;
+                _statesExit = null;
+            }
         }
     }
 }

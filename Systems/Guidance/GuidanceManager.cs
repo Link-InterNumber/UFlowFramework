@@ -25,6 +25,8 @@ namespace PowerCellStudio
         /// </summary>
         public List<int> currentIndex => _currentIndex;
 
+        public int executingIndex => currentIndex != null && currentIndex.Count > 0 ? currentIndex[currentIndex.Count - 1] : -1;
+
         private int _nextIndex;
 
         /// <summary>
@@ -59,6 +61,8 @@ namespace PowerCellStudio
         protected override void Deinit()
         {
             OnGameReset();
+            onGuidanceEnd = null;
+            onGuidanceStart = null;
             _guidanceTags = null;
             _onIndex = null;
             _executedIndex = null;
@@ -71,10 +75,14 @@ namespace PowerCellStudio
         /// </summary>
         public void OnGameReset()
         {
+            UIManager.instance.CloseWindow<GuidanceWindow>();
+            onGuidanceStart.RemoveAllListeners();
+            onGuidanceEnd.RemoveAllListeners();
             _guidanceTags.Clear();
             _onIndex.Clear();
             _executedIndex.Clear();
             _currentIndex.Clear();
+            _nextIndex = -1;
         }
 
         /// <summary>
@@ -155,7 +163,7 @@ namespace PowerCellStudio
         /// <param name="index">引导索引 / Guidance index</param>
         public void DeregisterGuidance(int index)
         {
-            if (_currentIndex.Contains(index)) DeExecuteGuidance(index);
+            if (executingIndex == index) DeExecuteGuidance(index);
             _guidanceTags?.Remove(index);
         }
 
@@ -179,7 +187,7 @@ namespace PowerCellStudio
         /// <param name="index">引导索引 / Guidance index</param>
         public void SetGuidanceOff(int index)
         {
-            if (_currentIndex.Contains(index)) DeExecuteGuidance(index);
+            if (executingIndex == index) DeExecuteGuidance(index);
             _onIndex.Remove(index);
         }
 
@@ -203,13 +211,14 @@ namespace PowerCellStudio
             foreach (var i in _onIndex)
             {
                 if (!_guidanceTags.TryGetValue(i, out var guidanceTag)) continue;
+                var executed = ExecuteGuidance(guidanceTag);
+                if (!executed) continue;
                 executeIndex = i;
                 guidanceTag.OnExecute();
-                ExecuteGuidance(guidanceTag);
                 break;
             }
             _onIndex.Remove(executeIndex);
-            if (executeIndex > 0 ) _currentIndex.Add(executeIndex);
+            if (executeIndex > 0) _currentIndex.Add(executeIndex);
             return executeIndex > 0;
         }
         
@@ -218,20 +227,20 @@ namespace PowerCellStudio
         /// Execute the specified guidance.
         /// </summary>
         /// <param name="tag">引导标签 / Guidance tag</param>
-        private void ExecuteGuidance(GuidanceTag tag)
+        private bool ExecuteGuidance(GuidanceTag tag)
         {
             if(!tag)
             {
                 ModuleLogger.LogError<GuidanceManager>($"Guidance tag was destroy");
                 DeExecuteGuidance(0);
-                return;
+                return false;
             }
             var conf = _confProvider?.Invoke(tag.guidanceIndex);
             if (conf == null)
             {
                 ModuleLogger.LogError<GuidanceManager>($"Guidance index is not exist, index = {tag.guidanceIndex}");
                 DeExecuteGuidance(tag.guidanceIndex);
-                return;
+                return false;
             }
             UIManager.instance.OpenWindow<GuidanceWindow>(new GuidanceWindow.Info
             {
@@ -239,6 +248,7 @@ namespace PowerCellStudio
                 tag = tag
             });
             onGuidanceStart?.Invoke(conf.id);
+            return true;
         }
         
         /// <summary>

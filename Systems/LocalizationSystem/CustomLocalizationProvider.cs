@@ -23,6 +23,7 @@ namespace PowerCellStudio
 
         public void Init(Language language)
         {
+            _currentLanguage = language;
             AssetUtils.DeSpawnLoader(_assetLoader);
             _assetLoader = AssetUtils.SpawnLoader("CustomLocalizationProvider");
         }
@@ -33,7 +34,14 @@ namespace PowerCellStudio
             if (_configProvider == null) return false;
             var localizedString = _configProvider.GetLocalizedString(key, _currentLanguage);
             if (string.IsNullOrEmpty(localizedString)) return false;
-            result = string.Format(localizedString, param);
+            if (param == null || param.Length == 0)
+            {
+                result = localizedString;
+            }
+            else
+            {
+                result = string.Format(localizedString, param);
+            }
             return true;
         }
         

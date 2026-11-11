@@ -2,13 +2,17 @@
 
 namespace PowerCellStudio
 {
+    /// <summary>
+    /// 按 64 位块稀疏保存状态，空块不占用存储项。
+    /// Stores states in sparse 64-bit blocks, omitting empty blocks.
+    /// </summary>
     public class BitsState
     {
-        private readonly List<ulong> bits;
+        private readonly Dictionary<int, ulong> bits;
 
         public BitsState()
         {
-            bits = new List<ulong>();
+            bits = new Dictionary<int, ulong>();
         }
 
         public void SetState(int stateIndex, bool state)
@@ -21,19 +25,10 @@ namespace PowerCellStudio
             // 64位一个ulong
             var index = stateIndex / 64;
             var bitIndex = stateIndex % 64;
-            if (index >= bits.Count)
-                while (bits.Count <= index)
-                {
-                    bits.Add(0);
-                }
-            if (state)
-            {
-                bits[index] |= 1UL << bitIndex;
-            }
-            else
-            {
-                bits[index] &= ~(1UL << bitIndex);
-            }
+            bits.TryGetValue(index, out var value);
+            value = state ? value | (1UL << bitIndex) : value & ~(1UL << bitIndex);
+            if (value == 0) bits.Remove(index);
+            else bits[index] = value;
         }
 
         public bool GetState(int stateIndex)
@@ -45,8 +40,7 @@ namespace PowerCellStudio
             }
             var index = stateIndex / 64;
             var bitIndex = stateIndex % 64;
-            if (index >= bits.Count) return false;
-            return (bits[index] & (1UL << bitIndex)) != 0;
+            return bits.TryGetValue(index, out var value) && (value & (1UL << bitIndex)) != 0;
         }
 
         public void Clear()

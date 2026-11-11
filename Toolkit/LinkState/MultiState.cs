@@ -2,13 +2,17 @@ using System.Collections.Generic;
 
 namespace PowerCellStudio
 {
+    /// <summary>
+    /// 稀疏保存为真的非负状态索引，内存占用随真值数量增长。
+    /// Stores true non-negative state indices sparsely; memory scales with the number of true states.
+    /// </summary>
     public class MultiState
     {
-        private readonly List<bool> bits;
+        private readonly HashSet<int> bits;
 
         public MultiState()
         {
-            bits = new List<bool>();
+            bits = new HashSet<int>();
         }
 
         public void SetState(int stateIndex, bool state)
@@ -19,8 +23,8 @@ namespace PowerCellStudio
                 return;
             }
 
-            EnsureSize(stateIndex);
-            bits[stateIndex] = state;
+            if (state) bits.Add(stateIndex);
+            else bits.Remove(stateIndex);
         }
 
         public bool GetState(int stateIndex)
@@ -31,12 +35,7 @@ namespace PowerCellStudio
                 return false;
             }
 
-            if (stateIndex >= bits.Count)
-            {
-                return false;
-            }
-
-            return bits[stateIndex];
+            return bits.Contains(stateIndex);
         }
 
         public void Clear()
@@ -62,12 +61,5 @@ namespace PowerCellStudio
             return true;
         }
 
-        private void EnsureSize(int stateIndex)
-        {
-            while (bits.Count <= stateIndex)
-            {
-                bits.Add(false);
-            }
-        }
     }
 }

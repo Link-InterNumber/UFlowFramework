@@ -87,7 +87,7 @@ namespace PowerCellStudio
 
         public void ReleaseAsset(string key)
         {
-            _assetTable.ReleaseAsset(key);
+            _assetTable?.ReleaseAsset(key);
         }
 
         private IEnumerator LoadStringTable()
@@ -103,12 +103,16 @@ namespace PowerCellStudio
 
         private IEnumerator LoadAssetTable()
         {
+            if (_assetTable != null)
+            {
+                _assetTable.ReleaseAssets();
+            }
             var operationHandle = LocalizationSettings.AssetDatabase.GetTableAsync(ConstSetting.LocalizationAssetTable);
             yield return operationHandle;
             _assetTable = operationHandle.Result;
             if (!_assetTable)
             {
-                AssetLogger.LogError($"Can not load Localization string table: [{ConstSetting.LocalizationAssetTable}]\n{operationHandle.OperationException}");
+                AssetLogger.LogError($"Can not load Localization asset table: [{ConstSetting.LocalizationAssetTable}]\n{operationHandle.OperationException}");
             }
         }
     }
