@@ -1,6 +1,6 @@
 using System;
 
-namespace LinkState
+namespace PowerCellStudio
 {
    public interface ILinkStateOwner : IDisposable
    {

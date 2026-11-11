@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 
-namespace UFlowFramework.DataStructure
+namespace PowerCellStudio.DataStructure
 {
     /// <summary>
     /// 将具有相同分组条件的元素归并为连续区间的工具。

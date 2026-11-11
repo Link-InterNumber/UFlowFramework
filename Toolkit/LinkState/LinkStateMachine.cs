@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using PowerCellStudio;
 
-namespace LinkState
+namespace PowerCellStudio
 {
     /// <summary>
     /// Represents a state machine for managing states and transitions.

@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     /// <summary>采集空格键跳跃输入。 Captures jump input from the space key.</summary>
     public class JumpCapturer : ILegacyInputCapturer<LegacyInputKey>

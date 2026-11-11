@@ -7,7 +7,7 @@ using UnityEngine.InputSystem.Controls;
 using UnityEngine.InputSystem.LowLevel;
 #endif
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
 	/// <summary>
 	/// 监控玩家最近使用的输入设备类型，并在设备类型发生变化时发送事件。

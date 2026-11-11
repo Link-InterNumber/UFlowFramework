@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace LinkState
+namespace PowerCellStudio
 {
     public class ExecuteBehavior<T> where T: class
     {

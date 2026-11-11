@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
     /// <summary>UI 页面输入响应范围。仅栈顶页面接收输入。</summary>
     public class InputPage<TKey> : IInputPage<TKey>

@@ -97,6 +97,7 @@ namespace PowerCellStudio
             {
                 onRemove?.Invoke(_chunkDataMap[chunkIndex].Values);
                 _chunkDataMap[chunkIndex].Clear();
+                _chunkDataMap[chunkIndex] = null;
             }
             _loadedChunkRefCount[chunkIndex] = 0;
         }

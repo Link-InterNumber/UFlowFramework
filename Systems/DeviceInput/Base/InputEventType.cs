@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
     [Flags]
     public enum InputEventType

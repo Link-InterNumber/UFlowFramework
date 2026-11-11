@@ -171,7 +171,7 @@ adapter.inputStack.ClearPeekPage();
 using UnityEngine;
 using UFlowFramework;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     public sealed class FireCapturer : ILegacyInputCapturer<LegacyInputKey>
     {

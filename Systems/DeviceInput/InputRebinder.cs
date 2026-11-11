@@ -6,7 +6,7 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 #endif
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
 	/// <summary>
 	/// 运行时按键重绑定组件。Input System 和 Legacy Input Manager 同时启用时优先使用 Input System。

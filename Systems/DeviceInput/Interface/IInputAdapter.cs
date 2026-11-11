@@ -1,4 +1,4 @@
-﻿namespace UFlowFramework
+﻿namespace PowerCellStudio
 {
     public interface IInputAdapter<TKey>
     {

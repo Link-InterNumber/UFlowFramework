@@ -220,16 +220,16 @@ namespace PowerCellStudio.Editor
                     .Space();
             }
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "RegisterEvent")
-                .WriteLine("base.RegisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "RegisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.RegisterEvent(eventHost);");
             foreach (var CompInfo in _CompInfos)
             {
                 AddListenerStr(CompInfo, sb);
             }
             sb.EndWriteMethod();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "DeregisterEvent")
-                .WriteLine("base.DeregisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "DeregisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.DeregisterEvent(eventHost);");
             foreach (var CompInfo in _CompInfos)
             {
                 RemoveListenerStr(CompInfo, sb);

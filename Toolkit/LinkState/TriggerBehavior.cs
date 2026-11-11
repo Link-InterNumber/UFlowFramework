@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace LinkState
+namespace PowerCellStudio
 {
     public class TriggerBehavior<T> where T: class
     {

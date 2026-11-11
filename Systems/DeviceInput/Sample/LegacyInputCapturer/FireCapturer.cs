@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     /// <summary>采集鼠标左键开火输入。 Captures fire input from the left mouse button.</summary>
     public class FireCapturer : ILegacyInputCapturer<LegacyInputKey>

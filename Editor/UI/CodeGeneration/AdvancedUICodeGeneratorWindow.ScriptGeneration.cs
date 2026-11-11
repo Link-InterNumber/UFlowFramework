@@ -111,14 +111,14 @@ namespace PowerCellStudio.Editor
                 .EndWriteBody()
                 .Space();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "BindUIEvent");
+            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "BindUIEvent", "UIEventHost eventHost");
             foreach (var node in selectedFields)
             {
                 WriteAddListener(sb, node, "ctrlUI.");
             }
             sb.EndWriteMethod();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "DisbindUIEvent");
+            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "DisbindUIEvent", "UIEventHost eventHost");
             foreach (var node in selectedFields)
             {
                 WriteRemoveListener(sb, node, "ctrlUI.");
@@ -135,6 +135,8 @@ namespace PowerCellStudio.Editor
                 .Space()
                 .EndWriteMethod();
 
+            WriteEventMethods(sb, selectedFields, string.Empty);
+
             sb.EndWriteBody();
             sb.EndWriteBody();
             EndNamespace(sb);
@@ -149,16 +151,16 @@ namespace PowerCellStudio.Editor
             sb.WriteLine($"public class {className} : UIVirtualWindow<{windowClassName}>")
                 .StartWriteBody();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "RegisterEvent")
-                .WriteLine("base.RegisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "RegisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.RegisterEvent(eventHost);");
             foreach (var node in selectedFields)
             {
                 WriteAddListener(sb, node, "window.");
             }
             sb.EndWriteMethod();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "DeregisterEvent")
-                .WriteLine("base.DeregisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "DeregisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.DeregisterEvent(eventHost);");
             foreach (var node in selectedFields)
             {
                 WriteRemoveListener(sb, node, "window.");
@@ -217,16 +219,16 @@ namespace PowerCellStudio.Editor
 
         private void WriteWindowLifecycle(CsWriter sb, List<GeneratedFieldInfo> selectedFields)
         {
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "RegisterEvent")
-                .WriteLine("base.RegisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "RegisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.RegisterEvent(eventHost);");
             foreach (var node in selectedFields)
             {
                 WriteAddListener(sb, node, string.Empty);
             }
             sb.EndWriteMethod();
 
-            sb.StartWriteMethod(CsWriter.MethodSign.Public, CsWriter.MethodSign.Override, "void", "DeregisterEvent")
-                .WriteLine("base.DeregisterEvent();");
+            sb.StartWriteMethod(CsWriter.MethodSign.Protected, CsWriter.MethodSign.Override, "void", "DeregisterEvent", "UIEventHost eventHost")
+                .WriteLine("base.DeregisterEvent(eventHost);");
             foreach (var node in selectedFields)
             {
                 WriteRemoveListener(sb, node, string.Empty);

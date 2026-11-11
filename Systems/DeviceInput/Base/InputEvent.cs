@@ -1,7 +1,7 @@
 using System;
 using UnityEngine;
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
     /// <summary>统一输入数据，不暴露 Input System 或旧 Input API。</summary>
     public struct InputEvent<TKey>

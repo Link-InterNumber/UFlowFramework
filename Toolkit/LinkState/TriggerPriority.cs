@@ -1,4 +1,4 @@
-﻿namespace LinkState
+﻿namespace PowerCellStudio
 {
     public enum TriggerPriority
     {

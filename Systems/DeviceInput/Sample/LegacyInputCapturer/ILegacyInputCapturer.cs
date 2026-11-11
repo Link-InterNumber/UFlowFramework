@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     public interface ILegacyInputCapturer<TKey> : IDisposable
     {

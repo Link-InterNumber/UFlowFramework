@@ -1,7 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     /// <summary>
     /// 测试 LegacyInputAdapter 与 InputStack 的输入采集、页面切换和监听清理。

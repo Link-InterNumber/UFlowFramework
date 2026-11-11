@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using UnityEngine.Pool;
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
     public class InputStack<TKey> : IDisposable
     {

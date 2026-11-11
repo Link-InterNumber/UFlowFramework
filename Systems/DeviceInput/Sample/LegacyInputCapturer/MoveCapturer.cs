@@ -1,6 +1,6 @@
 ﻿using UnityEngine;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     public class MoveCapturer : ILegacyInputCapturer<LegacyInputKey>
     {

@@ -1,7 +1,7 @@
 ﻿using System.Collections.Generic;
 using UnityEngine;
 
-namespace UFlowFramework.Sample
+namespace PowerCellStudio.Sample
 {
     public enum LegacyInputKey
     {

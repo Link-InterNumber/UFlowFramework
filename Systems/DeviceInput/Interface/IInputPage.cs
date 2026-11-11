@@ -1,6 +1,6 @@
 using System;
 
-namespace UFlowFramework
+namespace PowerCellStudio
 {
     public interface IInputPage<TKey> : IDisposable
     {

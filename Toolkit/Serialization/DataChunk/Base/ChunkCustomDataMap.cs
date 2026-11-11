@@ -107,6 +107,7 @@ namespace PowerCellStudio
             onRemove?.Invoke(dataMap.Values);
             dataMap.Clear();
             _loadedChunkRefCount[chunkIndex] = 0;
+            _chunkDataMap.Remove(chunkIndex);
         }
 
         public bool IsChunkLoaded(int chunkIndex)
