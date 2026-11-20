@@ -23,7 +23,11 @@ namespace PowerCellStudio
                 var bytes = SerializeBinaryPayload(PlayerDataType.Binary, data);
                 bytes = PersistenceEnvelopeUtility.PackBinary(GetCurrentVersion<T>(), bytes);
                 if (encrypt) bytes = EncryptUtils.AESGcmEncrypt(bytes, ConstSetting.FileEncryptionKey);
-                File.WriteAllBytes(filePath, bytes);
+                TryGetSaveFilePath(saveKey + "temp", out var tempFilePath);
+                File.WriteAllBytes(tempFilePath, bytes);
+                // 使用临时文件替换原文件，确保写入过程的原子性
+                if (File.Exists(filePath)) File.Delete(filePath);
+                File.Move(tempFilePath, filePath);
                 LinkLogger.Log($"Save a Binary at {filePath}");
             }
             catch (Exception e)

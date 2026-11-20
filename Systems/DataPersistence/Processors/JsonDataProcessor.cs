@@ -22,15 +22,21 @@ namespace PowerCellStudio
             {
                 string json = SerializeStringPayload(PlayerDataType.Json, data);
                 var versionedJson = PersistenceEnvelopeUtility.PackString(GetCurrentVersion<T>(), json);
+                TryGetSaveFilePath(saveKey + "temp", out var tempFilePath);
                 if (encrypt)
                 {
                     var jsonEn = EncryptUtils.AESGcmEncrypt(versionedJson, ConstSetting.FileEncryptionKey);
-                    File.WriteAllText(filePath, jsonEn);
+                    File.WriteAllText(tempFilePath, jsonEn);
                 }
                 else
                 {
-                    File.WriteAllText(filePath, versionedJson);
+                    File.WriteAllText(tempFilePath, versionedJson);
                 }
+
+                // 使用临时文件替换原文件，确保写入过程的原子性
+                if (File.Exists(filePath)) File.Delete(filePath);
+                File.Move(tempFilePath, filePath);
+
                 LinkLogger.Log($"Save a Json at {filePath}");
                 return true;
             }

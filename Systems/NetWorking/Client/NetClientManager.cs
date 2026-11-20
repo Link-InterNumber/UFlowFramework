@@ -71,7 +71,7 @@ namespace PowerCellStudio
 
         public void Disconnect()
         {
-            if (_client == null || _client.IsConnected)
+            if (_client == null || !_client.IsConnected)
             {
                 return;
             }

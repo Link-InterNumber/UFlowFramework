@@ -122,7 +122,7 @@ namespace PowerCellStudio
         /// <returns>如果存在数据，则返回 true；否则返回 false。Returns true if the data exists; otherwise, false.</returns>
         public static bool HasSave(string saveKey, PlayerDataType dataType)
         {
-            var processor = GetProcessor(PlayerDataType.PlayerPrefs);
+            var processor = GetProcessor(dataType);
             if (processor == null) return false;
             return processor.HasSave(saveKey);
         }
