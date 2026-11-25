@@ -1,92 +1,22 @@
 ---
 name: search-scope-guard
 argument-hint: '<task>'
-description: 'Use when: 约束 agent 查找功能代码的范围。Default to the current open file and user-provided context; search the whole project only when the user explicitly requests whole-project scope.'
+description: 'Use when: 控制功能定位、调用链和代码检索范围；先查用户指定内容，再按完成任务所需扩展。 Search narrowly first; expand only as needed for the task.'
 user-invocable: true
 disable-model-invocation: false
 ---
 
-# Search Scope Guard
+# 搜索范围与协作
 
-## Goal
+## 搜索
 
-规范 agent 在查找功能代码、理解行为、定位调用链时的检索范围。
+- 先读用户指定的文件、符号和上下文；没有指定时从当前文件及相关上下文开始。不因“可能相关”扫描整个项目。
+- 沿直接引用逐步检查接口、基类、调用方、测试、配置和生成模板；实现、修复或审查变更时，允许为确认受影响的调用方、兼容性及验证而做有针对性的跨目录符号搜索。
+- 用户明确指定范围时遵守该范围。若必要依赖或调用方在范围之外，先说明原因并取得同意；用户明确要求全项目审查或搜索时，可在全项目检索。
+- 优先符号工具，再用限制目录和文件类型的搜索；一次合并独立检索和读取，避免重复扫描或输出无关内容。查不到时报告范围和不确定性，不猜测。
 
-默认规则：
-- 只使用当前打开的文件、用户附带的上下文、以及用户在问题中直接提供的代码片段。
-- 不主动检索整个项目。
-- 不因为“可能相关”就扩大到全局搜索。
+## 协作与交付
 
-仅当用户明确要求以下内容之一时，才允许对整个项目进行检索：
-- “搜索整个项目”
-- “全局查找”
-- “在所有文件里找”
-- “请扫描仓库”
-- 等价的明确全项目范围要求
-
-## Scope Rules
-
-### Default Scope
-
-When the user asks to locate or understand feature code, the agent must:
-1. Inspect the currently open file first.
-2. Read the user-provided attachments and context first.
-3. Search only within those materials unless they are insufficient.
-4. Prefer exact symbol lookup inside the open file or attached snippets before any broader search.
-
-### Escalation Rules
-
-The agent may expand scope only in this order:
-1. Current open file
-2. User attachments and quoted code
-3. Nearby related files explicitly mentioned by the user or clearly referenced in the current file
-4. Whole-project search only if the user explicitly requests it
-
-### Do Not
-
-- Do not start with a workspace-wide search when the user did not ask for it.
-- Do not use semantic search across the whole repository as the first step.
-- Do not infer that “find the implementation” means “search the entire project”.
-- Do not browse unrelated modules just because the codebase is large.
-
-## Procedure
-
-1. Read the current file or the user-provided code context first.
-2. Extract the exact symbol, function name, class name, enum value, or config key from the request.
-3. Search only the currently visible context for that symbol.
-4. If the answer is not present, check only directly related nearby files.
-5. If and only if the user explicitly asked for full-project search, expand to the whole workspace.
-6. Report the result with the scope used so the user knows whether the answer is local or global.
-
-## Examples
-
-### Correct behavior
-
-- User: “这个函数为什么返回 false？”
-  - First inspect the open file.
-  - Use attached code to infer behavior.
-  - Avoid whole-project search unless needed.
-
-- User: “请在整个项目里找所有 `GetQuestSetState` 的调用。”
-  - Whole-project search is allowed.
-
-### Incorrect behavior
-
-- User only provides one file and asks about a method.
-  - Wrong: scanning the whole repo immediately.
-
-## Output Guidance
-
-When following this skill, keep the investigation concise:
-- Prefer local evidence over global evidence.
-- State when the answer comes only from the current file or attachments.
-- If global search was required, explain why it was necessary.
-
-## Quality Checklist
-
-Before finishing, verify that:
-- The search scope matched the user’s request.
-- Whole-project search was only used when explicitly requested.
-- The answer is grounded in the current file or provided context whenever possible.
-- Unnecessary repository-wide exploration was avoided.
-
+- 默认自行处理简单任务或一条连续调用链；仅在宿主允许且确有独立、较大工作量时委派。给协作者明确目标、范围、只读或可写权限、交付格式和停止条件。
+- 不让多个协作者并发修改同一文件；共享关键约束与已有发现，避免重复检索。汇总结果时核对证据和冲突，再按影响运行必要验证。
+- 只加载当前任务相关的技能和参考资料；引用具体位置、报告实际验证和未检查部分，不把猜测当结论。
