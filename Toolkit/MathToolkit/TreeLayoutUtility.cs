@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
-using UFlowFramework.DataStructure;
 
 namespace PowerCellStudio
 {
