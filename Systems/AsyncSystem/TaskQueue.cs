@@ -44,34 +44,30 @@ namespace PowerCellStudio
                 _onComplete?.Invoke();
                 return;
             }
-            var task = _actions.Peek();
+            var task = _actions.Dequeue();
             if (task != null)
             {
                 if (task.IsCompleted)
                 {
                     // 任务已经完成，直接继续下一个
-                    _actions.Dequeue();
                     InvokeQueue();
                     return;
                 }
                 if (task.IsFaulted)
                 {
                     Debug.LogError($"Task failed: {task.Exception}");
-                    _actions.Dequeue();
                     InvokeQueue();
                     return;
                 }
                 if (task.IsCanceled)
                 {
                     Debug.LogWarning("Task was canceled.");
-                    _actions.Dequeue();
                     InvokeQueue();
                     return;
                 }
                 await task;
                 await Task.Delay(Mathf.CeilToInt(_interval * 1000));
             }
-            _actions.Dequeue();
             InvokeQueue();
         }
 

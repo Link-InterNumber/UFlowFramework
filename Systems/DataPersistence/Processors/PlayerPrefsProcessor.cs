@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 
@@ -11,26 +12,53 @@ namespace PowerCellStudio
 
         public override string extension => "playerPref";
 
+        private const string PlayerPrefsHistoryKeys = "PlayerPrefsHistoryKeys";
+
+        private HashSet<string> _historyKeys;
+
+        private void RequireHistroyKeys()
+        {
+            if (_historyKeys!= null) return;
+            _historyKeys = new HashSet<string>();
+            var histroyKeys = PlayerPrefs.GetString(PlayerPrefsHistoryKeys, "");
+            var keys = histroyKeys.Split(',');
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (string.IsNullOrEmpty(keys[i])) continue;
+                _historyKeys.Add(keys[i]);
+            }
+        }
+
         public override bool HasSave(string saveKey)
         {
-            return PlayerPrefs.HasKey(saveKey);
+            RequireHistroyKeys();
+            return _historyKeys.Contains(saveKey) && PlayerPrefs.HasKey(saveKey);
         }
 
         public override void Clear(string saveKey)
         {
+            _historyKeys?.Remove(saveKey);
             PlayerPrefs.DeleteKey(saveKey);
             base.Clear(saveKey);
         }
 
         public override void ClearAll()
         {
-            PlayerPrefs.DeleteAll();
+            RequireHistroyKeys();
+            foreach (var key in _historyKeys)
+            {
+                PlayerPrefs.DeleteKey(key);
+            }
+            _historyKeys?.Clear();
+            PlayerPrefs.DeleteKey(PlayerPrefsHistoryKeys);
             base.ClearAll();
         }
 
         public override bool Save<T>(string saveKey, T data, bool encrypt)
         {
             if (string.IsNullOrEmpty(saveKey)) return false;
+            RequireHistroyKeys();
+            _historyKeys.Add(saveKey);
             string json = SerializeStringPayload(PlayerDataType.PlayerPrefs, data);
             var versionedJson = PersistenceEnvelopeUtility.PackString(GetCurrentVersion<T>(), json);
             if (encrypt)
@@ -42,12 +70,8 @@ namespace PowerCellStudio
             {
                 PlayerPrefs.SetString(saveKey, versionedJson);
             }
+            PlayerPrefs.SetString(PlayerPrefsHistoryKeys, string.Join(",", _historyKeys));
             PlayerPrefs.Save();
-            if (TryGetSaveFilePath(saveKey, out var filePath))
-            {
-                CheckDirectory();
-                File.WriteAllText(filePath, "");
-            }
             return true;
         }
 
@@ -59,7 +83,7 @@ namespace PowerCellStudio
 
         public override T Read<T>(string saveKey, bool decrypt)
         {
-            if (!PlayerPrefs.HasKey(saveKey)) return default;
+            if (!HasSave(saveKey)) return default;
             string json = PlayerPrefs.GetString(saveKey, "{}");
             var content = decrypt ? EncryptUtils.Base64Decrypt(json) : json;
             var version = 0;

@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
 using PowerCellStudio;
-
 using UnityEngine;
 
 public class MaxHeapPerformanceTest : PowerCellStudio.RunTestMono

@@ -204,11 +204,21 @@ namespace PowerCellStudio
                 _executedEvents.Add(laterEvent);
             }
             _latereEvents.Clear();
-            foreach (var laterEvent in _executedEvents)
+            try
             {
-                laterEvent.Invoke();
+                foreach (var laterEvent in _executedEvents)
+                {
+                    laterEvent.Invoke();
+                }
             }
-            _executedEvents.Clear();
+            catch (System.Exception e)
+            {
+                Debug.LogError(e);
+            }
+            finally
+            {
+                _executedEvents.Clear();
+            }
         }
 
         public void InvokeLaterEvent(IInvolke @event)
