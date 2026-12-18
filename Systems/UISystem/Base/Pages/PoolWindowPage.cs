@@ -12,17 +12,6 @@ namespace PowerCellStudio
 
         public void OpenUI<T>(IUIParent page, object data, Action beforeOpen) where T : class, IUIChild
         {
-            var panelType = typeof(T);
-            if (IsUIGoingToOpen<T>(out var request))
-            {
-                request.SetOpenData(data, () =>
-                {
-                    var openedWindow = GetUI<T>();
-                    UIUtils.SetUIChildToParent(openedWindow, page);
-                    beforeOpen?.Invoke();
-                });
-                return;
-            }
             var window = GetUI<T>();
             if (window != null)
             {
@@ -31,13 +20,12 @@ namespace PowerCellStudio
                 beforeOpen?.Invoke();
                 return;
             }
-            var newRequest = OpenWindowRequestFactroy.Create(this, panelType, false, data, () =>
+            OpenUI<T>(data, () =>
             {
                 var openedWindow = GetUI<T>();
                 UIUtils.SetUIChildToParent(openedWindow, page);
                 beforeOpen?.Invoke();
             });
-            _windowRequests.AddWindowRequest(newRequest);
         }
 
         public override void OnClose()

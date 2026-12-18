@@ -23,12 +23,12 @@ namespace PowerCellStudio
         protected Dictionary<Type, IUIChild> _children = new Dictionary<Type, IUIChild>();
         Dictionary<Type, IUIChild> IUIParent.children => _children;
 
-        protected OpenWindowRequestHolder _windowRequests = new OpenWindowRequestHolder();
-        OpenWindowRequestHolder IUIParent.windowRequests
-        {
-            get => _windowRequests;
-            set => _windowRequests = value;
-        }
+        private WindowLoader _windowLoader;
+        private WindowLoader windowLoader => _windowLoader ??= new WindowLoader(
+            this,
+            () => _assetsLoader,
+            () => UIManager.instance.canvasRenderMode,
+            action => ApplicationManager.instance.DelayedNextFrame(action));
         
         public RectTransform rectTransform => transform as RectTransform;
 
@@ -43,35 +43,18 @@ namespace PowerCellStudio
             _assetsLoader = null;
             _children = null;
             _openedUIs = null;
-            _windowRequests = null;
+            _windowLoader?.Clear();
+            _windowLoader = null;
         }
 
         public void OpenUI<T>(object data, Action beforeOpen = null) where T : class, IUIChild
         {
-            var panelType = typeof(T);
-            if (IsUIGoingToOpen<T>(out var request))
-            {
-                request.SetOpenData(data, beforeOpen);
-                return;
-            }
-            var window = GetUI<T>();
-            if (window != null)
-            {
-                beforeOpen?.Invoke();
-                UIUtils.OpenUI(window, data);
-                return;
-            }
-            var newRequest = OpenWindowRequestFactroy.Create(this, panelType, false, data, beforeOpen);
-            _windowRequests.AddWindowRequest(newRequest);
+            windowLoader.Open<T>(data, beforeOpen);
         }
 
         public void PreloadUI<T>() where T : class, IUIChild
         {
-            if (IsUIGoingToOpen<T>(out _)) return;
-            var window = GetUI<T>();
-            if (window != null) return;
-            var newRequest = OpenWindowRequestFactroy.Create(this, typeof(T), true, null, null);
-            _windowRequests.AddWindowRequest(newRequest);
+            windowLoader.Preload<T>();
         }
 
         public bool CloseUI<T>(Action onClosed) where T : class, IUIChild
@@ -117,9 +100,19 @@ namespace PowerCellStudio
             return _children.TryGetValue(typeof(T), out var child) ? (T) child : null;
         }
 
-        public bool IsUIGoingToOpen<T>(out IOpenWindowRequest request) where T : class, IUIChild
+        public bool IsUIGoingToOpen<T>() where T : class, IUIChild
         {
-            return _windowRequests.IsUIGoingToOpen<T>(out request);
+            return _windowLoader != null && _windowLoader.IsPending<T>();
+        }
+
+        public bool IsUIGoingToOpen(Type windowType)
+        {
+            return _windowLoader != null && _windowLoader.IsPending(windowType);
+        }
+
+        public bool IsAnyWindowOpening()
+        {
+            return _windowLoader != null && _windowLoader.PendingCount > 0;
         }
 
         public IUIChild GetTopUI()

@@ -1,0 +1,42 @@
+# UFlowFramework code style & naming rules (replaces prose in .github/skills/uflow-code-style)
+
+[*.cs]
+indent_style = space
+indent_size = 4
+
+# PascalCase for types, interfaces (I-prefix), enums, delegates, methods, properties, constants
+dotnet_naming_rule.interfaces_must_be_pascal_case.symbols = interface
+dotnet_naming_rule.interfaces_must_be_pascal_case.style = pascal_case_with_i
+dotnet_naming_rule.interfaces_must_be_pascal_case.severity = warning
+
+dotnet_naming_rule.types_and_members_must_be_pascal_case.symbols = types_and_public_members
+dotnet_naming_rule.types_and_members_must_be_pascal_case.style = pascal_case
+dotnet_naming_rule.types_and_members_must_be_pascal_case.severity = warning
+
+dotnet_naming_rule.private_fields_must_be_underscore_camel.symbols = private_fields
+dotnet_naming_rule.private_fields_must_be_underscore_camel.style = underscore_camel_case
+dotnet_naming_rule.private_fields_must_be_underscore_camel.severity = warning
+
+# Symbol groups
+dotnet_naming_symbols.interface.applicable_kinds = interface
+dotnet_naming_symbols.interface.applicable_accessibilities = *
+
+dotnet_naming_symbols.types_and_public_members.applicable_kinds = class, struct, enum, delegate, method, property
+dotnet_naming_symbols.types_and_public_members.applicable_accessibilities = *
+
+dotnet_naming_symbols.private_fields.applicable_kinds = field
+dotnet_naming_symbols.private_fields.applicable_accessibilities = private
+dotnet_naming_symbols.private_fields.required_modifiers =
+
+# Naming styles
+dotnet_naming_style.pascal_case.capitalization = pascal_case
+
+dotnet_naming_style.pascal_case_with_i.required_prefix = I
+dotnet_naming_style.pascal_case_with_i.capitalization = pascal_case
+
+dotnet_naming_style.underscore_camel_case.required_prefix = _
+dotnet_naming_style.underscore_camel_case.capitalization = camel_case
+
+# Do not lint third-party code
+[Plugins/**/*.cs]
+generated_code = true

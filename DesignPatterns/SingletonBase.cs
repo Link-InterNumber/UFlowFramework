@@ -2,7 +2,12 @@ using System;
 
 namespace PowerCellStudio
 {
-    public abstract class SingletonBase<T> : IDisposable where T: class, new()
+    internal interface ISingletonRegistration
+    {
+        void RegisterSingleton();
+    }
+
+    public abstract class SingletonBase<T> : IDisposable, ISingletonRegistration where T: class, new()
     {
         protected SingletonBase(){}
 
@@ -39,6 +44,13 @@ namespace PowerCellStudio
         }
         
         protected virtual void Deinit(){}
+
+        void ISingletonRegistration.RegisterSingleton()
+        {
+            if (_instance != null && !ReferenceEquals(_instance, this))
+                throw new InvalidOperationException($"SingletonBase {typeof(T).Name} instance already set.");
+            _instance = (T)(object)this;
+        }
 
         public void Dispose()
         {

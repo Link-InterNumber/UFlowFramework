@@ -68,7 +68,7 @@ namespace PowerCellStudio
             // var mapModule = ModuleManager.Instance.Get<MapModule>();
             // mapModule.CreatStageMap(1);
             AssetLogger.Log("AddressableManager Inited!");
-            ModuleManager.Create();
+            ModuleManager.Create(RegisterModules);
             StartCoroutine(OnAssetUtilsInited());
 
         }
@@ -80,6 +80,11 @@ namespace PowerCellStudio
             EventManager.instance.onStartGame.Invoke();
             ReadyForStart();
         }
+
+        /// <summary>
+        /// 注册项目模块及其工厂。 / Register project module factories.
+        /// </summary>
+        protected virtual void RegisterModules(ModuleRegistry registry) { }
 
         /// <summary>
         /// 程序初始化完成，可以开始业务逻辑

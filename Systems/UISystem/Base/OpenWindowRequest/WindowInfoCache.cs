@@ -51,8 +51,8 @@ namespace PowerCellStudio
                 return null;
             }
             var bindWindowType = virtualWindowType.GetGenericArguments()[0];
-            _bindWindowType[bindWindowType] = windowType;
-            return windowType;
+            _bindWindowType[windowType] = bindWindowType;
+            return bindWindowType;
         }
     }
 }

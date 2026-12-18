@@ -30,8 +30,6 @@ namespace PowerCellStudio
         internal HashStack<IUIChild> openedUIs { get; }
         
         internal Dictionary<Type, IUIChild> children { get; }
-        
-        internal OpenWindowRequestHolder windowRequests { get; set; }
 
         public PagePushMode pushMode {get; set;}
 
@@ -78,7 +76,19 @@ namespace PowerCellStudio
         /// 界面是否在加载中
         /// Whether the UI is being loaded
         /// </summary>
-        public bool IsUIGoingToOpen<T>(out IOpenWindowRequest request) where T : class, IUIChild;
+        public bool IsUIGoingToOpen<T>() where T : class, IUIChild;
+
+        /// <summary>
+        /// 界面是否在加载中
+        /// Whether the UI is being loaded
+        /// </summary>
+        public bool IsUIGoingToOpen(Type windowType);
+
+        /// <summary>
+        /// 是否有任何窗口正在加载中
+        /// Whether any window is currently being loaded
+        /// </summary>
+        public bool IsAnyWindowOpening();
         
         /// <summary>
         /// 获取最上层的UI

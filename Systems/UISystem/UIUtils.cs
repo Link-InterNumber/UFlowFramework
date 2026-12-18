@@ -132,7 +132,7 @@ namespace PowerCellStudio
                         CloseUI(child, null, true);
                     if (child is IUIPoolable && poolParent != null
                         && !poolParent.children.ContainsKey(child.GetType()) 
-                        && !poolParent.windowRequests.IsUIGoingToOpen(key, out _))
+                        && !poolParent.IsUIGoingToOpen(key))
                     {
                         SetUIChildToParent(child, poolParent);
                     }
@@ -186,7 +186,7 @@ namespace PowerCellStudio
                 {
                     widgets[i].OnWidgetEnable();
                 }
-                EventManager.instance.onUIOpen.Invoke(child);
+                EventManager.instance?.onUIOpen.Invoke(child);
             }
             else if (ui is IUIParent parent)
             {
@@ -196,7 +196,7 @@ namespace PowerCellStudio
                 {
                     parentOpenedUI.OnFocus();
                 }
-                EventManager.instance.onPageOpen.Invoke(parent);
+                EventManager.instance?.onPageOpen.Invoke(parent);
             }
         }
 

@@ -108,7 +108,7 @@ namespace PowerCellStudio
         /// <returns>是否有窗口正在打开 / Whether any windows are opening</returns>
         public bool IsAnyWindowOpening(IUIParent page)
         {
-            return page != null && page.windowRequests != null && page.windowRequests.Count > 0;
+            return page != null && page.IsAnyWindowOpening();
         }
 
         private void SortingPage()
@@ -396,7 +396,7 @@ namespace PowerCellStudio
                 }
                 else if (typeof(IUIPoolable).IsAssignableFrom(windowType)
                          && _poolPage.GetUI<T>() == null 
-                         && !_poolPage.IsUIGoingToOpen<T>(out _))
+                         && !_poolPage.IsUIGoingToOpen<T>())
                 {
                     UIUtils.RemoveChild(window);
                     UIUtils.SetUIChildToParent(window, _poolPage);
