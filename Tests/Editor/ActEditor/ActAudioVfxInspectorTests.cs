@@ -237,9 +237,9 @@ namespace PowerCellStudio.Tests
                 Assert.That(editor.NaturalDuration, Is.EqualTo(_clip.length).Within(1e-4f));
 
                 // 手填不存在的路径：警告 + 自然时长未知；仍不改写 length。
-                Assert.That(editor.SetClipPath("Assets/Does/Not/Exist_Act08.wav"), Is.True);
-                Assert.That(node.clip.assetPath, Is.EqualTo("Assets/Does/Not/Exist_Act08.wav"));
-                Assert.That(clipInfo.text, Does.Contain("找不到 AudioClip 资产").And.Contain("Assets/Does/Not/Exist_Act08.wav")
+                Assert.That(editor.SetClipPath(MissingAudioAssetPath), Is.True);
+                Assert.That(node.clip.assetPath, Is.EqualTo(MissingAudioAssetPath));
+                Assert.That(clipInfo.text, Does.Contain("找不到 AudioClip 资产").And.Contain(MissingAudioAssetPath)
                     .And.Contain("加载会失败"));
                 Assert.That(clipInfo.style.color.value, Is.EqualTo(new Color(1f, 0.76f, 0.36f, 1f)));
                 Assert.That(editor.NaturalDuration, Is.Zero);
@@ -430,9 +430,9 @@ namespace PowerCellStudio.Tests
                 Assert.That(editor.EffectiveRate, Is.EqualTo(1f / 3f).Within(1e-5f));
 
                 // 手填不存在路径：警告 + 倍率未知；不改写 length。
-                Assert.That(editor.SetPrefabPath("Assets/Does/Not/Exist_Act08.prefab"), Is.True);
-                Assert.That(node.prefab.assetPath, Is.EqualTo("Assets/Does/Not/Exist_Act08.prefab"));
-                Assert.That(prefabInfo.text, Does.Contain("找不到 Prefab 资产").And.Contain("Assets/Does/Not/Exist_Act08.prefab")
+                Assert.That(editor.SetPrefabPath(MissingVfxAssetPath), Is.True);
+                Assert.That(node.prefab.assetPath, Is.EqualTo(MissingVfxAssetPath));
+                Assert.That(prefabInfo.text, Does.Contain("找不到 Prefab 资产").And.Contain(MissingVfxAssetPath)
                     .And.Contain("加载会失败"));
                 Assert.That(prefabInfo.style.color.value, Is.EqualTo(new Color(1f, 0.76f, 0.36f, 1f)));
                 Assert.That(editor.EffectiveRate, Is.Zero);
@@ -518,11 +518,11 @@ namespace PowerCellStudio.Tests
             // 3) 时间轴悬停 tooltip 构建：音效/特效块带「需 Play 模式预览」行，动画块不带。
             Asset.tracks.Clear();
             var audio = Audio("audio", _clipPath, 0f, 1f);
-            var vfx = Vfx("vfx", "fx/a.prefab", 0f, 1f);
+            var vfx = Vfx("vfx", MissingVfxAssetPath, 0f, 1f);
             var anim = new ActAnimationNode
             {
                 id = "anim",
-                clip = new AssetPath<AnimationClip> { assetPath = "clip.anim" },
+                clip = new AssetPath<AnimationClip> { assetPath = "Assets/Res/empty.anim" },
                 start = 0f,
                 length = 1f
             };

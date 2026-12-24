@@ -140,8 +140,10 @@ namespace PowerCellStudio.Act
         private Boundary[] _boundaries = Array.Empty<Boundary>();
         private bool[] _prepareCompleted = Array.Empty<bool>();
         private int[] _prepareProblemStart = Array.Empty<int>();
+        private bool[] _disabled = Array.Empty<bool>();
 
         private int _nodeCount;
+        private int _disabledCount;
         private int _boundaryCount;
         private int _boundaryCursor;
         private int _activeCount;
@@ -202,8 +204,24 @@ namespace PowerCellStudio.Act
         /// <summary>当前是否处于 Seek 重建中（供需要跳过一次性进入冲量的节点判断）。Whether a silent/seek rebuild is in progress.</summary>
         public bool IsSeeking => _seeking;
 
-        /// <summary>是否存在阻塞性 Error（校验 / 创建运行时 / 准备 / 运行期异常）。Whether any blocking error was recorded.</summary>
+        /// <summary>是否存在任一 Error（节点局部或整条 Act）；供 UI/测试读取，判定是否阻塞请用 <see cref="HasBlockingErrors"/>。</summary>
         public bool HasErrors => HasErrorProblems();
+
+        /// <summary>
+        /// 是否存在阻塞整条 Act 预览/播放的 Error（仅 <see cref="ActProblemScope.Act"/> 范围：结构/全局错误）。
+        /// 节点局部 Error 只禁用该节点（见 <see cref="DisabledNodeCount"/> / <see cref="IsNodeDisabled"/>），不阻塞。
+        /// Whether any Act-scope (structural/global) error blocks the whole session.
+        /// </summary>
+        public bool HasBlockingErrors => HasBlockingErrorProblems();
+
+        /// <summary>被禁用并跳过的节点数：节点配置/绑定/资源/运行期错误，创建或准备失败，或运行期钩子抛异常。Nodes disabled and skipped.</summary>
+        public int DisabledNodeCount => _disabledCount;
+
+        /// <summary>
+        /// 规范槽位节点是否已被禁用（不进入边界调度、不执行 OnEnter/OnTick/OnExit 等）。越界返回 false。
+        /// Whether the node at the canonical slot is disabled and skipped; false when out of range.
+        /// </summary>
+        public bool IsNodeDisabled(int slot) => slot >= 0 && slot < _nodeCount && _disabled[slot];
 
         /// <summary>
         /// 本次会话是否由「仅 EditMode 确定性预览」创建：为 true 时仅 Play 模式执行的节点（音效/特效/受力）在
@@ -213,7 +231,10 @@ namespace PowerCellStudio.Act
         /// </summary>
         public bool IsEditModePreview => _editModePreview;
 
-        /// <summary>本次求值中是否有节点或通道抛出异常（Runner 据此进入 Error）；异常路径才为 true。Whether a runtime hook faulted.</summary>
+        /// <summary>
+        /// 是否有通道（<see cref="ActPlaybackPass"/>）抛出全局异常（Runner 据此进入 Error）。节点钩子异常只禁用该节点并记
+        /// Node 范围 Error，不会置位本标志。异常路径才为 true。Whether a global pass fault irrecoverably failed the session.
+        /// </summary>
         public bool HasRuntimeError => _runtimeError;
 
         /// <summary>校验、编译准备与运行期问题（含 Warning）；按发现顺序。Problems in discovery order; caller may read anytime.</summary>
@@ -239,8 +260,10 @@ namespace PowerCellStudio.Act
 
         /// <summary>
         /// 编译一份 Act 为可准备会话：执行 <see cref="ActValidator.Validate"/>（含节点自定义校验）、按规范顺序收集节点、
-        /// 一次性创建全部节点运行时并建立边界表与活跃缓冲。只读资产、不修改任何节点数据。失败时
-        /// <see cref="HasErrors"/> 为 true，<see cref="Problems"/> 含带轨道/节点定位的 Error，不抛出异常。
+        /// 一次性创建全部节点运行时并建立边界表与活跃缓冲。只读资产、不修改任何节点数据。
+        /// 只有 Act 范围（结构/全局）Error 才会使编译失败（<see cref="HasBlockingErrors"/> 为 true，<c>Duration = 0</c>）；
+        /// 节点局部 Error（校验 / CreateRuntime 抛异常、返回 null 或报告 Error）只把该节点禁用并跳过（<see cref="IsNodeDisabled"/>），
+        /// 其余节点照常编译；<see cref="HasErrors"/> 仍能为 true。不抛出异常。
         /// </summary>
         /// <param name="asset">要播放的 Act；不得修改。Act to compile; never mutated.</param>
         /// <param name="target">动作目标 GameObject，必填。Target GameObject (required).</param>
@@ -276,7 +299,7 @@ namespace PowerCellStudio.Act
 
             var validation = ActValidator.Validate(asset, _target);
             _problems.AddRange(validation);
-            if (HasErrorProblems() || asset.tracks == null)
+            if (HasBlockingErrorProblems() || asset.tracks == null)
             {
                 FailCompile();
                 return;
@@ -330,8 +353,8 @@ namespace PowerCellStudio.Act
             _runtimes = new ActNodeRuntime[total];
             _activeSlots = new int[total];
             _nodeActiveSlot = new int[total];
-            _boundaries = total == 0 ? Array.Empty<Boundary>() : new Boundary[total * 2];
-            _boundaryCount = _boundaries.Length;
+            _disabled = total == 0 ? Array.Empty<bool>() : new bool[total];
+            _disabledCount = 0;
 
             var duration = 0f;
             for (var i = 0; i < total; i++)
@@ -351,44 +374,101 @@ namespace PowerCellStudio.Act
                 }
 
                 _nodeActiveSlot[i] = -1;
-                _boundaries[i * 2] = new Boundary { Time = end, Node = i, IsStart = false };
-                _boundaries[i * 2 + 1] = new Boundary { Time = node.start, Node = i, IsStart = true };
+                if (HasNodeErrorForSlot(i))
+                {
+                    // 节点自身的配置/绑定/校验 Error：只禁用并跳过该节点，不调用 CreateRuntime。
+                    _disabled[i] = true;
+                    _disabledCount++;
+                }
             }
 
             _duration = duration;
 
             for (var i = 0; i < total; i++)
             {
+                if (_disabled[i])
+                {
+                    continue;
+                }
+
                 var entry = entries[i];
                 var node = entry.Node;
                 var validationContext = new ActNodeValidationContext(_target, entry.TrackIndex, entry.NodeIndex,
                     node, _problemSink, _editModePreview);
                 var compileContext = new ActNodeCompileContext(validationContext, _runner, _loader, this, i);
+                var problemStart = _problems.Count;
+                ActNodeRuntime runtime = null;
+                var failed = false;
                 try
                 {
-                    _runtimes[i] = node.CreateRuntime(compileContext);
+                    runtime = node.CreateRuntime(compileContext);
                 }
                 catch (Exception exception)
                 {
                     _problems.Add(new ActProblem(ActProblemSeverity.Error,
-                        "创建节点运行时异常：" + exception.Message, entry.TrackIndex, entry.NodeIndex, node.id));
+                        "创建节点运行时异常：" + exception.Message, entry.TrackIndex, entry.NodeIndex, node.id,
+                        ActProblemScope.Node));
+                    failed = true;
+                }
+
+                if (!failed && HasBlockingErrorSince(problemStart))
+                {
+                    // 节点在 CreateRuntime 中报告了结构/全局 Error：阻塞整条 Act（已创建的运行时由 FailCompile 释放）。
+                    _runtimes[i] = runtime;
+                    FailCompile();
+                    return;
+                }
+
+                if (!failed && runtime == null)
+                {
+                    _problems.Add(new ActProblem(ActProblemSeverity.Error, "节点未创建运行时（CreateRuntime 返回 null）",
+                        entry.TrackIndex, entry.NodeIndex, node.id, ActProblemScope.Node));
+                    failed = true;
+                }
+                else if (!failed && HasNodeErrorForSlotSince(problemStart, i))
+                {
+                    // CreateRuntime 期间报告了节点局部 Error：只禁用该节点（释放其运行时）。
+                    failed = true;
+                }
+
+                if (failed)
+                {
+                    _disabled[i] = true;
+                    _disabledCount++;
                     _runtimes[i] = null;
+                    if (runtime != null)
+                    {
+                        DisposeDisabledRuntime(i, runtime);
+                    }
+
                     continue;
                 }
 
-                if (_runtimes[i] == null)
-                {
-                    _problems.Add(new ActProblem(ActProblemSeverity.Error, "节点未创建运行时（CreateRuntime 返回 null）",
-                        entry.TrackIndex, entry.NodeIndex, node.id));
-                }
+                _runtimes[i] = runtime;
             }
 
-            if (HasErrorProblems())
+            if (HasBlockingErrorProblems())
             {
                 FailCompile();
                 return;
             }
 
+            // 只有未被禁用的节点进入边界调度；Duration 仍按全部节点（含被禁用节点）的 end 计算。
+            var boundaryCapacity = (total - _disabledCount) * 2;
+            _boundaries = boundaryCapacity == 0 ? Array.Empty<Boundary>() : new Boundary[boundaryCapacity];
+            var boundaryCount = 0;
+            for (var i = 0; i < total; i++)
+            {
+                if (_disabled[i])
+                {
+                    continue;
+                }
+
+                _boundaries[boundaryCount++] = new Boundary { Time = _ends[i], Node = i, IsStart = false };
+                _boundaries[boundaryCount++] = new Boundary { Time = _starts[i], Node = i, IsStart = true };
+            }
+
+            _boundaryCount = boundaryCount;
             if (_boundaryCount > 1)
             {
                 Array.Sort(_boundaries, BoundaryComparison);
@@ -397,21 +477,36 @@ namespace PowerCellStudio.Act
             _compiled = true;
         }
 
+        /// <summary>释放一个被禁用节点的运行时；Dispose 异常只记节点局部 Error，不阻塞其余节点。</summary>
+        private void DisposeDisabledRuntime(int slot, ActNodeRuntime runtime)
+        {
+            try
+            {
+                runtime.Dispose();
+            }
+            catch (Exception exception)
+            {
+                AddNodeError(slot, "Dispose 异常：" + exception.Message);
+            }
+        }
+
         private void FailCompile()
         {
             _failed = true;
             _compiled = false;
             _acceptProblems = false;
             _duration = 0f;
+            _boundaryCount = 0;
             DisposeRuntimes();
             DisposePasses();
         }
 
         /// <summary>
         /// 启动准备阶段：依次调用每个节点运行时的 <see cref="ActNodeRuntime.Prepare"/>（可能同步完成）。
-        /// 全部成功后回调一次 <paramref name="onPrepared"/>；任一失败/异常则记录带定位的 Error、释放已创建资源并回调。
+        /// 全部就绪后回调一次 <paramref name="onPrepared"/>；单个节点准备失败/抛异常/报告节点局部 Error 时只禁用该节点
+        /// （释放其运行时）并继续等其余节点；只有结构/全局（Act 范围）Error 才使准备整体失败、释放全部资源。
         /// 返回 true 表示准备已在本次调用内结算（回调已同步触发），false 表示仍在等待异步回调。
-        /// 准备失败后内核 <see cref="HasErrors"/> 为 true，<see cref="IsPrepared"/> 为 false。
+        /// 准备被阻塞性错误否决后 <see cref="IsPrepared"/> 为 false、<see cref="HasBlockingErrors"/> 为 true。
         /// </summary>
         public bool Prepare(Action<ActPlayback> onPrepared)
         {
@@ -433,11 +528,11 @@ namespace PowerCellStudio.Act
             _onPrepared = onPrepared;
             _preparing = true;
             _prepareGeneration = ++_generation;
-            _prepareRemaining = _nodeCount;
+            _prepareRemaining = _nodeCount - _disabledCount;
             _prepareCompleted = new bool[_nodeCount];
             _prepareProblemStart = new int[_nodeCount];
 
-            if (_nodeCount == 0)
+            if (_prepareRemaining == 0)
             {
                 FinishPreparing();
                 return true;
@@ -448,6 +543,12 @@ namespace PowerCellStudio.Act
                 if (_disposed || !_preparing)
                 {
                     break;
+                }
+
+                if (_disabled[i])
+                {
+                    _prepareCompleted[i] = true;
+                    continue;
                 }
 
                 var generation = _prepareGeneration;
@@ -461,6 +562,12 @@ namespace PowerCellStudio.Act
                 {
                     OnNodePrepareThrew(generation, nodeIndex, exception);
                 }
+
+                if (_preparing && HasBlockingErrorProblems())
+                {
+                    FailPreparing();
+                    break;
+                }
             }
 
             return !_preparing;
@@ -473,8 +580,7 @@ namespace PowerCellStudio.Act
                 return;
             }
 
-            _problems.Add(new ActProblem(ActProblemSeverity.Error, "节点准备异常：" + exception.Message,
-                _trackIndices[nodeIndex], _nodeIndices[nodeIndex], _nodeIds[nodeIndex]));
+            AddNodeError(nodeIndex, "节点准备异常：" + exception.Message);
             OnNodePrepared(generation, nodeIndex, false);
         }
 
@@ -486,16 +592,32 @@ namespace PowerCellStudio.Act
             }
 
             _prepareCompleted[nodeIndex] = true;
-            var reportedError = HasErrorForNodeSince(_prepareProblemStart[nodeIndex], nodeIndex);
+
+            // 任何节点在准备阶段报告了结构/全局 Error：整条 Act 准备失败（仍走 FailPreparing）。
+            if (HasBlockingErrorProblems())
+            {
+                FailPreparing();
+                return;
+            }
+
+            var reportedError = HasNodeErrorForSlotSince(_prepareProblemStart[nodeIndex], nodeIndex);
             if (!success || reportedError)
             {
                 if (!reportedError)
                 {
                     _problems.Add(new ActProblem(ActProblemSeverity.Error, "节点准备失败",
-                        _trackIndices[nodeIndex], _nodeIndices[nodeIndex], _nodeIds[nodeIndex]));
+                        _trackIndices[nodeIndex], _nodeIndices[nodeIndex], _nodeIds[nodeIndex],
+                        ActProblemScope.Node));
                 }
 
-                FailPreparing();
+                // 只禁用该节点：释放其运行时并继续等待其余节点；全部就绪后照常进入 Playing。
+                DisablePreparedNode(nodeIndex);
+                _prepareRemaining--;
+                if (_prepareRemaining <= 0)
+                {
+                    FinishPreparing();
+                }
+
                 return;
             }
 
@@ -506,14 +628,66 @@ namespace PowerCellStudio.Act
             }
         }
 
-        private bool HasErrorForNodeSince(int startIndex, int nodeIndex)
+        /// <summary>准备失败的节点：标记禁用、置空并释放其运行时；其余节点继续准备。</summary>
+        private void DisablePreparedNode(int nodeIndex)
+        {
+            if (_disabled[nodeIndex])
+            {
+                return;
+            }
+
+            _disabled[nodeIndex] = true;
+            _disabledCount++;
+            var runtime = _runtimes[nodeIndex];
+            _runtimes[nodeIndex] = null;
+            if (runtime != null)
+            {
+                DisposeDisabledRuntime(nodeIndex, runtime);
+            }
+        }
+
+        /// <summary>从 <paramref name="startIndex"/> 起是否新增了该节点的节点局部 Error（不改 _runtimeError）。</summary>
+        private bool HasNodeErrorForSlotSince(int startIndex, int nodeIndex)
         {
             var track = _trackIndices[nodeIndex];
             var local = _nodeIndices[nodeIndex];
             for (var i = Mathf.Max(0, startIndex); i < _problems.Count; i++)
             {
                 var problem = _problems[i];
-                if (problem.IsError && problem.TrackIndex == track && problem.NodeIndex == local)
+                if (problem.IsError && !problem.BlocksPlayback && problem.TrackIndex == track &&
+                    problem.NodeIndex == local)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>规范槽位节点在已收集的问题中是否已有节点局部 Error。</summary>
+        private bool HasNodeErrorForSlot(int slot)
+        {
+            var track = _trackIndices[slot];
+            var local = _nodeIndices[slot];
+            for (var i = 0; i < _problems.Count; i++)
+            {
+                var problem = _problems[i];
+                if (problem.IsError && !problem.BlocksPlayback && problem.TrackIndex == track &&
+                    problem.NodeIndex == local)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>从 <paramref name="startIndex"/> 起是否新增了阻塞整条 Act 的 Error（Act 范围）。</summary>
+        private bool HasBlockingErrorSince(int startIndex)
+        {
+            for (var i = Mathf.Max(0, startIndex); i < _problems.Count; i++)
+            {
+                if (_problems[i].BlocksPlayback)
                 {
                     return true;
                 }
@@ -638,6 +812,12 @@ namespace PowerCellStudio.Act
                     break;
                 }
 
+                if (boundaryTime == target)
+                {
+                    // 即使该边界属于后来被禁用的节点，也要在 target 处结算其余活跃节点与通道。
+                    hadBoundaryAtTarget = true;
+                }
+
                 _time = boundaryTime;
                 var alreadySettled = boundaryTime < target;
                 if (alreadySettled)
@@ -661,10 +841,6 @@ namespace PowerCellStudio.Act
                 }
 
                 ProcessBoundariesAt(boundaryTime, alreadySettled);
-                if (boundaryTime == target)
-                {
-                    hadBoundaryAtTarget = true;
-                }
             }
 
             if (!_disposed && !_runtimeError && (target > _time || hadBoundaryAtTarget || _firstEvaluation))
@@ -695,6 +871,13 @@ namespace PowerCellStudio.Act
                 }
 
                 var node = boundary.Node;
+                if (_disabled[node])
+                {
+                    // 该节点在运行期被禁用（钩子异常等）：其后续边界直接跳过，不再调度。
+                    _boundaryCursor++;
+                    continue;
+                }
+
                 if (boundary.IsStart)
                 {
                     AddActive(node);
@@ -708,7 +891,7 @@ namespace PowerCellStudio.Act
                         InvokeTick(node, local);
                     }
 
-                    if (!_runtimeError && !_disposed)
+                    if (!_disabled[node] && !_runtimeError && !_disposed)
                     {
                         InvokeExit(node, local);
                     }
@@ -862,7 +1045,7 @@ namespace PowerCellStudio.Act
             }
 
             EnsureActiveOrder();
-            for (var i = 0; i < _activeCount; i++)
+            for (var i = 0; i < _activeCount; )
             {
                 if (_disposed || _runtimeError)
                 {
@@ -871,6 +1054,15 @@ namespace PowerCellStudio.Act
 
                 var node = _activeSlots[i];
                 InvokeTick(node, ClampLocal(time - _starts[node], node));
+                if (_activeOrderDirty)
+                {
+                    // 某个节点 Tick 抛异常被禁用：RemoveActive 把末尾槽位换到 i，重排后继续处理 i（不跳过后继节点）。
+                    EnsureActiveOrder();
+                }
+                else
+                {
+                    i++;
+                }
             }
         }
 
@@ -885,67 +1077,123 @@ namespace PowerCellStudio.Act
             return localTime > length ? length : localTime;
         }
 
-        private void InvokeEnter(int node, float localTime)
+        /// <summary>调用 OnEnter；返回是否抛异常（异常 → 只禁用该节点，其余节点继续）。</summary>
+        private bool InvokeEnter(int node, float localTime)
         {
             var runtime = _runtimes[node];
             if (runtime == null)
             {
-                return;
+                return false;
             }
 
             try
             {
                 runtime.OnEnter(localTime);
+                return false;
             }
             catch (Exception exception)
             {
-                ReportRuntimeError(node, "OnEnter", exception);
+                DisableNodeAfterFault(node, "OnEnter", exception, true);
+                return true;
             }
         }
 
-        private void InvokeTick(int node, float localTime)
+        /// <summary>调用 OnTick；返回是否抛异常（异常 → 只禁用该节点，其余节点继续）。</summary>
+        private bool InvokeTick(int node, float localTime)
         {
             var runtime = _runtimes[node];
             if (runtime == null)
             {
-                return;
+                return false;
             }
 
             try
             {
                 runtime.OnTick(localTime);
+                return false;
             }
             catch (Exception exception)
             {
-                ReportRuntimeError(node, "OnTick", exception);
+                DisableNodeAfterFault(node, "OnTick", exception, true);
+                return true;
             }
         }
 
-        private void InvokeExit(int node, float localTime)
+        /// <summary>调用 OnExit；返回是否抛异常（异常 → 只禁用该节点，其余节点继续）。</summary>
+        private bool InvokeExit(int node, float localTime)
         {
             var runtime = _runtimes[node];
             if (runtime == null)
             {
-                return;
+                return false;
             }
 
             try
             {
                 runtime.OnExit(localTime);
+                return false;
             }
             catch (Exception exception)
             {
-                ReportRuntimeError(node, "OnExit", exception);
+                DisableNodeAfterFault(node, "OnExit", exception, false);
+                return true;
             }
         }
 
+        /// <summary>
+        /// 运行期节点钩子（OnEnter/OnTick/OnExit/OnFixedStep/OnRoundReset）抛异常：只禁用该节点并记带定位的
+        /// Node 范围 Error，其余节点照常执行；若该节点仍活跃则先尽力 OnExit 再 Dispose，随后 RemoveActive。
+        /// 只在异常路径调用（字符串拼接与异常本身会分配，不影响稳态 0 B）。
+        /// </summary>
+        private void DisableNodeAfterFault(int node, string hook, Exception exception, bool tryExit)
+        {
+            if (_disabled[node])
+            {
+                return;
+            }
+
+            AddNodeError(node, hook + " 异常：" + exception.Message);
+            var wasActive = _nodeActiveSlot[node] >= 0;
+            _disabled[node] = true;
+            _disabledCount++;
+            var runtime = _runtimes[node];
+            _runtimes[node] = null;
+
+            if (runtime != null && wasActive && tryExit)
+            {
+                try
+                {
+                    runtime.OnExit(ClampLocal(_time - _starts[node], node));
+                }
+                catch (Exception exitException)
+                {
+                    AddNodeError(node, "OnExit 异常：" + exitException.Message);
+                }
+            }
+
+            RemoveActive(node);
+            if (runtime != null)
+            {
+                DisposeDisabledRuntime(node, runtime);
+            }
+        }
+
+        /// <summary>追加一条带定位的节点局部 Error（不阻塞整条 Act）。</summary>
+        private void AddNodeError(int node, string message)
+        {
+            _problems.Add(new ActProblem(ActProblemSeverity.Error, message, _trackIndices[node], _nodeIndices[node],
+                _nodeIds[node], ActProblemScope.Node));
+        }
+
+        /// <summary>通道/全局错误（非节点局部）：阻塞整条会话并让 Runner 进入 Error。</summary>
         private void ReportRuntimeError(int node, string hook, Exception exception)
         {
             _runtimeError = true;
             if (node >= 0 && node < _nodeCount)
             {
                 _problems.Add(new ActProblem(ActProblemSeverity.Error,
-                    hook + " 异常：" + exception.Message, _trackIndices[node], _nodeIndices[node], _nodeIds[node]));
+                    hook + " 异常：" + exception.Message, _trackIndices[node], _nodeIndices[node], _nodeIds[node],
+                    ActProblemScope.Act));
             }
             else
             {
@@ -978,6 +1226,11 @@ namespace PowerCellStudio.Act
         {
             for (var i = 0; i < _nodeCount && !_disposed; i++)
             {
+                if (_disabled[i])
+                {
+                    continue;
+                }
+
                 var runtime = _runtimes[i];
                 if (runtime == null)
                 {
@@ -990,8 +1243,8 @@ namespace PowerCellStudio.Act
                 }
                 catch (Exception exception)
                 {
-                    ReportRuntimeError(i, "OnRoundReset", exception);
-                    return;
+                    // 只禁用抛异常的节点，其余节点继续重置（通道异常仍算全局）。
+                    DisableNodeAfterFault(i, "OnRoundReset", exception, false);
                 }
             }
 
@@ -1028,7 +1281,7 @@ namespace PowerCellStudio.Act
             if (_activeCount > 0)
             {
                 EnsureActiveOrder();
-                for (var i = 0; i < _activeCount; i++)
+                for (var i = 0; i < _activeCount; )
                 {
                     if (_disposed || _runtimeError || IsPhysicsStepInterrupted())
                     {
@@ -1039,17 +1292,23 @@ namespace PowerCellStudio.Act
                     var runtime = _runtimes[node];
                     if (runtime == null)
                     {
+                        i++;
                         continue;
                     }
 
                     try
                     {
                         runtime.OnFixedStep(fixedDeltaTime);
+                        i++;
                     }
                     catch (Exception exception)
                     {
-                        ReportRuntimeError(node, "OnFixedStep", exception);
-                        return;
+                        // 只禁用抛异常的节点，本步其余活跃节点与通道继续执行。
+                        DisableNodeAfterFault(node, "OnFixedStep", exception, true);
+                        if (_activeOrderDirty)
+                        {
+                            EnsureActiveOrder();
+                        }
                     }
                 }
             }
@@ -1260,23 +1519,29 @@ namespace PowerCellStudio.Act
             var previousSuppress = _suppressDispatch;
             _dispatchEvents = false;
             _suppressDispatch = true;
-            for (var i = 0; i < _activeCount; i++)
+            for (var i = 0; i < _activeCount; )
             {
                 var node = _activeSlots[i];
                 var runtime = _runtimes[node];
                 if (runtime == null)
                 {
+                    i++;
                     continue;
                 }
 
                 try
                 {
                     runtime.OnExit(ClampLocal(_time - _starts[node], node));
+                    i++;
                 }
                 catch (Exception exception)
                 {
-                    _problems.Add(new ActProblem(ActProblemSeverity.Error, "OnExit 异常：" + exception.Message,
-                        _trackIndices[node], _nodeIndices[node], _nodeIds[node]));
+                    // 静默退出（Stop/Seek 重建/循环回绕）中 OnExit 抛异常的节点同样只禁用该节点。
+                    DisableNodeAfterFault(node, "OnExit", exception, false);
+                    if (_activeOrderDirty)
+                    {
+                        EnsureActiveOrder();
+                    }
                 }
             }
 
@@ -1309,7 +1574,7 @@ namespace PowerCellStudio.Act
                 catch (Exception exception)
                 {
                     _problems.Add(new ActProblem(ActProblemSeverity.Error, "Dispose 异常：" + exception.Message,
-                        _trackIndices[i], _nodeIndices[i], _nodeIds[i]));
+                        _trackIndices[i], _nodeIndices[i], _nodeIds[i], ActProblemScope.Node));
                 }
             }
         }
@@ -1379,6 +1644,19 @@ namespace PowerCellStudio.Act
             for (var i = 0; i < _problems.Count; i++)
             {
                 if (_problems[i].IsError)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool HasBlockingErrorProblems()
+        {
+            for (var i = 0; i < _problems.Count; i++)
+            {
+                if (_problems[i].BlocksPlayback)
                 {
                     return true;
                 }

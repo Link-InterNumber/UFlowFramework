@@ -32,7 +32,6 @@ namespace PowerCellStudio.Tests
             _transform.localPosition = new Vector3(1f, 2f, 3f);
             _transform.localRotation = Quaternion.identity;
             _transform.localScale = new Vector3(2f, 3f, 4f);
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9606 });
         }
 
         [TearDown]
@@ -215,14 +214,16 @@ namespace PowerCellStudio.Tests
             Assert.That(ActValidator.Validate(_asset, null).Any(p => p.IsError && p.NodeId == "world-scale"),
                 Is.True, "World Scale is structurally invalid, independent of a target.");
 
-            Assert.That(Runner.Play(_asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "world-scale" && p.Message.Contains("世界")), Is.True,
+            Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "World Scale 是节点局部 Error：只禁用该节点。");
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "world-scale" && p.Message.Contains("世界")), Is.True,
                 DescribeProblems(Runner.Problems));
             Runner.Tick(0.5f);
             Runner.Tick(2f);
-            AssertVectorExact(_transform.localScale, new Vector3(2f, 3f, 4f), "Rejected Play must not write any transform channel.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "被禁用的 World Scale 节点不写通道；时间线按 Duration 走完。");
+            AssertVectorExact(_transform.localScale, new Vector3(2f, 3f, 4f), "Disabled World Scale node must not write any transform channel.");
             Runner.Stop();
             AssertVectorExact(_transform.localScale, new Vector3(2f, 3f, 4f), "No silent localScale fallback for World Scale.");
 

@@ -150,6 +150,7 @@ namespace PowerCellStudio
 #if UNITY_EDITOR
             AssetUtils.Deinit();
 #endif
+            IndexGetter.instance?.ResetAll();
         }
 
         public void SetLoading(bool isLoading)

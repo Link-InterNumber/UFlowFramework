@@ -37,7 +37,6 @@ namespace PowerCellStudio.Tests
             _transform.localPosition = new Vector3(1f, 2f, 3f);
             _transform.localRotation = Quaternion.identity;
             _transform.localScale = new Vector3(2f, 3f, 4f);
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9607 });
             ActTransformChannels.DiagnosticChannelWrites = 0;
         }
 

@@ -102,20 +102,34 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void Play_RejectsAssetWithEmptyEventKey_WithoutEnteringAnyNode()
+        public void Play_EmptyEventKey_DisablesOnlyThatNode_OtherNodesStillPlay()
         {
             var bad = KeyNode("  ", ActEventTrigger.Enter, 0f, 1f, "empty-key");
             var probe = new KernelProbeNode { id = "probe", tag = "P", start = 0f, length = 1f };
             Track(bad);
             Track(probe);
 
-            Assert.That(Runner.Play(_asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Runner.LastError, Does.Contain("key").And.Contain("不能为空"));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "empty-key" && p.TrackIndex == 0 && p.NodeIndex == 0), Is.True);
-            Assert.That(probe.CreateRuntimeCalls, Is.Zero, "Validation failure blocks runtime creation entirely.");
-            Assert.That(probe.LastRuntime, Is.Null);
+            Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(Runner.LastError, Is.Null, "节点局部 Error 不设置 LastError。");
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "empty-key" && p.TrackIndex == 0 && p.NodeIndex == 0), Is.True,
+                DescribeProblems(Runner.Problems));
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Message.Contains("key") && p.Message.Contains("不能为空")), Is.True,
+                DescribeProblems(Runner.Problems));
+            Assert.That(probe.CreateRuntimeCalls, Is.EqualTo(1), "只有坏节点被跳过；好节点照常创建运行时。");
+            Assert.That(probe.LastRuntime, Is.Not.Null);
             Assert.That(Runner.CurrentTime, Is.Zero);
+
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(probe.LastRuntime.EnterCalls, Is.EqualTo(1), "好节点照常进入执行。");
+            Assert.That(probe.LastRuntime.TickCalls, Is.EqualTo(1));
+
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(probe.LastRuntime.ExitCalls, Is.EqualTo(1));
+            Assert.That(Runner.CurrentTime, Is.EqualTo(1f));
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));

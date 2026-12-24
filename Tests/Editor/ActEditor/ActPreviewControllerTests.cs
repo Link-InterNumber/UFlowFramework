@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using PowerCellStudio.Editor.Act;
@@ -24,7 +25,7 @@ namespace PowerCellStudio.Tests
     /// <summary>
     /// Ticket 10 EditMode 测试：隔离 Act 预览场景 + 预览控制器（不依赖 VisualElement）：开窗即建预览场景、克隆隔离、
     /// 播放/暂停/停止/循环/速度/擦洗、事件日志语义、Error 门禁、编辑后安全重建、EditMode 门控（Play-only 节点只校验不执行）、
-    /// 异步 Preparing/失败、切换 Act/刷新克隆、释放清理（源对象与工作场景 dirty 全程不变）。
+    /// 真实资源同步加载/节点局部失败、切换 Act/刷新克隆、释放清理（源对象与工作场景 dirty 全程不变）。
     /// </summary>
     [TestFixture]
     public class ActPreviewControllerTests
@@ -32,6 +33,10 @@ namespace PowerCellStudio.Tests
         private GameObject _source;
         private ActPreviewController _controller;
         private string _tempFolder;
+        private string _testClipPath;
+        private const string RealAudioClipPath = "Assets/Res/Audio/Button.wav";
+        private const string RealPrefabAssetPath = "Assets/UFlowFramework/BuiltIn/UI/DebugWindow.prefab";
+        private readonly List<IAssetLoader> _spawnedLoaders = new List<IAssetLoader>();
         private int _baselinePreviewCount;
         private bool _dirtyAtSetUp;
 
@@ -40,6 +45,11 @@ namespace PowerCellStudio.Tests
         {
             _tempFolder = "Assets/__Act10Tests_" + Guid.NewGuid().ToString("N");
             AssetDatabase.CreateFolder("Assets", Path.GetFileName(_tempFolder));
+            // 真实可加载的 AnimationClip 资产：真实加载恢复 / 同步动画预览测试经真实工程路径读取它。
+            _testClipPath = _tempFolder + "/Act10PreviewTestClip.anim";
+            AssetDatabase.CreateAsset(AnimationTestClips.LinearPositionX(1f, 10f, "Act10PreviewTestClip"), _testClipPath);
+            AssetDatabase.ImportAsset(_testClipPath, ImportAssetOptions.ForceUpdate);
+            AssetDatabase.Refresh();
             // 确保存在一个有名字的活动场景以验证「活动场景不变」：使用未命名默认场景（项目当前活动场景）即可。
         }
 
@@ -53,6 +63,7 @@ namespace PowerCellStudio.Tests
 
             AssetDatabase.Refresh();
             _tempFolder = null;
+            _testClipPath = null;
         }
 
         [SetUp]
@@ -63,6 +74,7 @@ namespace PowerCellStudio.Tests
             ActAnimationNode.ResetDiagnostics();
             ActRigidbodyForceNode.ResetDiagnostics();
             ActRigidbody2DForceNode.ResetDiagnostics();
+            _spawnedLoaders.Clear();
             _baselinePreviewCount = EditorSceneManager.previewSceneCount;
             // 全量套件里前面的测试可能已把当前未命名场景弄脏；「预览不改变 dirty 标志」应相对进入本测试时的基线比较。
             _dirtyAtSetUp = EditorSceneManager.GetActiveScene().isDirty;
@@ -80,25 +92,41 @@ namespace PowerCellStudio.Tests
         [TearDown]
         public void TearDown()
         {
-            if (_controller != null)
+            try
             {
-                _controller.Dispose();
-                _controller = null;
-            }
+                if (_controller != null)
+                {
+                    _controller.Dispose();
+                    _controller = null;
+                }
 
-            if (_source != null)
+                if (_source != null)
+                {
+                    Object.DestroyImmediate(_source);
+                    _source = null;
+                }
+
+                // 清理可能残留的临时预览场景（只清本测试用命名的 Act Preview）。
+                CleanupStrayActPreviewScenes();
+                ActAudioNode.ResetDiagnostics();
+                ActVfxPrefabNode.ResetDiagnostics();
+                ActAnimationNode.ResetDiagnostics();
+                ActRigidbodyForceNode.ResetDiagnostics();
+                ActRigidbody2DForceNode.ResetDiagnostics();
+            }
+            finally
             {
-                Object.DestroyImmediate(_source);
-                _source = null;
-            }
+                // 控制器 Dispose（Runner 可能归还节点地址）之后，再把本测试经 AssetUtils.SpawnLoader 创建的加载器归还池。
+                for (var i = 0; i < _spawnedLoaders.Count; i++)
+                {
+                    if (_spawnedLoaders[i] != null)
+                    {
+                        AssetUtils.DeSpawnLoader(_spawnedLoaders[i]);
+                    }
+                }
 
-            // 清理可能残留的临时预览场景（只清本测试用命名的 Act Preview）。
-            CleanupStrayActPreviewScenes();
-            ActAudioNode.ResetDiagnostics();
-            ActVfxPrefabNode.ResetDiagnostics();
-            ActAnimationNode.ResetDiagnostics();
-            ActRigidbodyForceNode.ResetDiagnostics();
-            ActRigidbody2DForceNode.ResetDiagnostics();
+                _spawnedLoaders.Clear();
+            }
         }
 
         private static void CleanupStrayActPreviewScenes()
@@ -121,6 +149,14 @@ namespace PowerCellStudio.Tests
         }
 
         // ------------------------------------------------------------------ helpers
+
+        /// <summary>经 UFlow 入口创建一个真实加载器（EditMode 下为同步 EditorFallbackLoader），由 TearDown 统一归还池。</summary>
+        private IAssetLoader SpawnTestLoader()
+        {
+            var loader = AssetUtils.SpawnLoader("ActPreviewControllerTests");
+            _spawnedLoaders.Add(loader);
+            return loader;
+        }
 
         private static ActAsset NewAsset()
         {
@@ -831,81 +867,140 @@ namespace PowerCellStudio.Tests
         // ------------------------------------------------------------------ 5. 校验 / Error 门禁 / 编辑后重建
 
         [Test]
-        public void ErrorProblems_BlockPreview_AndShowReason_UntilFixed()
+        public void StructuralErrors_BlockPreview_AndShowReason_UntilFixed()
         {
+            // 结构错误（同轨道重叠 / 同 Transform 通道重叠，Act 范围 Error）仍阻塞整条预览。
             var asset = NewAsset();
-            AddTrack(asset, "Events", EventNode(0f, 1f, string.Empty)); // 空 key → Error
+            AddTrack(asset, "Move",
+                PositionNode(0f, 1f, Vector3.zero, new Vector3(4f, 0f, 0f), ActTransformEndBehavior.Keep, "move-a"),
+                PositionNode(0.5f, 1f, Vector3.zero, new Vector3(4f, 0f, 0f), ActTransformEndBehavior.Keep, "move-b"));
             _controller.EnsurePreviewScene();
             _controller.SetAsset(asset);
 
             Assert.That(_controller.GateReason, Is.Not.Null);
-            Assert.That(_controller.GateReason, Does.Contain("事件 key 不能为空"));
+            Assert.That(_controller.GateReason, Does.Contain("重叠"));
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error));
             Assert.That(_controller.CanPreview, Is.False);
 
-            // 有 Error 时即使选了目标也不能播。
+            // 有结构 Error 时即使选了目标也不能播。
             Assert.That(_controller.SetSource(_source), Is.True, _controller.LastActionMessage);
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error));
-            Assert.That(_controller.Play(), Is.False, "有 Error 时禁止开始预览。");
-            Assert.That(_controller.LastActionMessage, Does.Contain("事件 key 不能为空"));
+            Assert.That(_controller.Play(), Is.False, "有结构 Error 时禁止开始预览。");
+            Assert.That(_controller.LastActionMessage, Does.Contain("重叠"));
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error));
             Assert.That(_controller.Time, Is.EqualTo(0f));
-            Assert.That(_controller.Seek(0.2f), Is.False, "有 Error 时禁止擦洗求值。");
+            Assert.That(_controller.Seek(0.2f), Is.False, "有结构 Error 时禁止擦洗求值。");
             Assert.That(_controller.Clone.transform.localPosition, Is.EqualTo(_source.transform.localPosition), "被阻塞时克隆不被求值。");
 
             // 修正数据后再通知：门禁放开、可播。
-            asset.tracks[0].nodes[0].id = asset.tracks[0].nodes[0].id;
-            ((ActEventKeyNode)asset.tracks[0].nodes[0]).key = "fixed";
+            ((ActTransformNode)asset.tracks[0].nodes[1]).start = 1f;
             _controller.NotifyAssetEdited(asset);
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle), DescribeProblems(_controller));
             Assert.That(_controller.CanPreview, Is.True, _controller.GateReason);
             Assert.That(_controller.Play(), Is.True);
             _controller.Tick(0.1f);
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing));
-            Assert.That(_controller.Events.Count, Is.EqualTo(1));
-            Assert.That(_controller.Events[0].Key, Is.EqualTo("fixed"));
+            Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(0.4f).Within(1e-2f));
         }
 
         [Test]
-        public void RuntimeError_DuringPlay_BlocksContinuation_AndShowsReason()
+        public void NodeLocalError_SkipsOnlyBadNode_GoodNodesStillPreviewAndScrub()
         {
-            // 用动画节点 + 失败加载器触发准备失败 → Error（带原因），停止推进。
+            // 节点自身配置 Error（空事件 key）只禁用该节点：不阻塞门禁，其余节点照常预览/擦洗。
+            var asset = NewAsset();
+            AddTrack(asset, "Events", EventNode(0f, 1f, string.Empty));
+            AddTrack(asset, "Move", PositionNode(0f, 1f, Vector3.zero, new Vector3(10f, 0f, 0f),
+                ActTransformEndBehavior.Keep, "move-good"));
+            _controller.EnsurePreviewScene();
+            _controller.SetAsset(asset);
+            Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle), DescribeProblems(_controller));
+            Assert.That(_controller.SetSource(_source), Is.True, _controller.LastActionMessage);
+            Assert.That(_controller.CanPreview, Is.True, _controller.GateReason);
+            Assert.That(_controller.GateReason, Is.Null);
+            Assert.That(_controller.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node &&
+                                                      p.Message.Contains("事件 key 不能为空")), Is.True, DescribeProblems(_controller));
+            Assert.That(_controller.Problems.Any(p => p.BlocksPlayback), Is.False, DescribeProblems(_controller));
+
+            Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+            Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing));
+            _controller.Tick(0.5f);
+            Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f), "坏节点被跳过，好节点真实执行。");
+            Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), "单个坏节点不再阻塞整条 Act。");
+            Assert.That(_controller.Events.Count, Is.EqualTo(0), "空 key 的坏节点被跳过，不产生事件。");
+
+            // 擦洗同样可用（走同一个内核，坏节点不参与求值）。
+            Assert.That(_controller.Seek(0.25f), Is.True, _controller.LastActionMessage);
+            Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Paused));
+            Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(2.5f).Within(1e-2f));
+
+            // 从 0 擦洗越过坏节点的 Enter 边界（t=0）：坏节点被跳过，不应写入事件日志。
+            _controller.Stop();
+            Assert.That(_controller.Seek(0.5f), Is.True, _controller.LastActionMessage);
+            Assert.That(_controller.Events.Count, Is.EqualTo(0), "被跳过的坏事件节点在擦洗模拟里也不产生事件日志。");
+            Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f));
+            _controller.Stop();
+        }
+
+        [Test]
+        public void NodeLoadFailure_SkipsBadNode_OtherNodesKeepPlaying_AndRecoversAfterStop()
+        {
+            // 动画节点加载失败是节点局部错误：只禁用该节点并记带定位 Error，同 Act 的 Transform 节点照常执行。
             var source = new GameObject("Act10_AnimFailSource");
             source.AddComponent<Animator>();
+            var missingClipPath = _tempFolder + "/Act10MissingClip.anim";
             var asset = NewAsset();
             AddTrack(asset, "Anim", new ActAnimationNode
             {
                 id = "anim", start = 0f, length = 1f,
-                clip = new AssetPath<AnimationClip> { assetPath = "clips/does-not-exist.anim" }
+                clip = new AssetPath<AnimationClip> { assetPath = missingClipPath }
             });
-            var loader = new RecordingAssetLoader { index = 9801, AutoFail = true };
+            AddTrack(asset, "Move", PositionNode(0f, 1f, Vector3.zero, new Vector3(10f, 0f, 0f),
+                ActTransformEndBehavior.Keep, "move-good"));
+            var loader = SpawnTestLoader();
             try
             {
                 _controller.SetAssetLoader(loader);
                 _controller.EnsurePreviewScene();
                 _controller.SetAsset(asset);
                 Assert.That(_controller.SetSource(source), Is.True, _controller.LastActionMessage);
-                // AutoFail 在 Prepare 内同步失败：Play 可直接返回 false 并就地进入 Error（同步失败路径），
-                // 也可能先返回 true 再由 Failed 回调进入 Error；两种情况都必须落到 Error + 原因 + 禁播。
-                _controller.Play();
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error), "准备失败进入 Error。");
-                Assert.That(_controller.ErrorReason, Does.Contain("动画片段加载失败"));
-                Assert.That(_controller.GateReason, Does.Contain("加载失败"));
-                Assert.That(_controller.CanPreview, Is.False);
-                Assert.That(_controller.Play(), Is.False, "Error 后不能继续。");
-                Assert.That(_controller.Seek(0.2f), Is.False);
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), DescribeProblems(_controller));
+                var failedNodeProblem = false;
+                for (var i = 0; i < _controller.Problems.Count; i++)
+                {
+                    var problem = _controller.Problems[i];
+                    if (problem.IsError && problem.Scope == ActProblemScope.Node && problem.TrackIndex == 0 &&
+                        problem.Message.Contains("动画片段加载失败"))
+                    {
+                        failedNodeProblem = true;
+                    }
+                }
 
-                // 换成功 loader 后 Stop → 清错并回到可播状态。
-                loader.AutoFail = false;
-                loader.AutoComplete = true;
-                loader.DefaultClip = AnimationTestClips.LinearPositionX(1f, 10f);
+                Assert.That(failedNodeProblem, Is.True, "加载失败以带定位的节点局部 Error 报告：" + DescribeProblems(_controller));
+                Assert.That(_controller.Problems.Any(p => p.BlocksPlayback), Is.False, DescribeProblems(_controller));
+                Assert.That(_controller.ErrorReason, Is.Null);
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "加载失败（未受理）的地址不会被真实加载器记录。");
+
+                _controller.Tick(0.5f);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), "坏动画节点不阻塞整条 Act。");
+                Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f), "好节点照常执行。");
+                Assert.That(_controller.Seek(0.25f), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Paused));
+                Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(2.5f).Within(1e-2f));
+
+                // 把动画节点改成真实存在的 clip 资产路径后 Stop → 清错并回到可播状态；下一次 Play 由真实加载器同步加载成功。
+                var animNode = (ActAnimationNode)asset.tracks[0].nodes[0];
+                animNode.clip.assetPath = _testClipPath;
                 _controller.Stop();
                 Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle));
                 Assert.That(_controller.CanPreview, Is.True, _controller.GateReason);
-                Assert.That(_controller.Play(), Is.True);
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
                 _controller.Tick(0.5f);
                 Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing));
+                Assert.That(_controller.Problems.Any(p => p.IsError), Is.False, DescribeProblems(_controller));
                 Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f));
+                Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { _testClipPath }),
+                    "真实存在的 clip 资产经同步加载成功并由加载器记录。");
             }
             finally
             {
@@ -983,7 +1078,10 @@ namespace PowerCellStudio.Tests
             AddTrack(first, "Move", PositionNode(0f, 1f, Vector3.zero, new Vector3(4f, 0f, 0f), ActTransformEndBehavior.Keep));
             AddTrack(first, "Events", EventNode(0.1f, 0.2f, "first", ActEventTrigger.Enter));
             var second = NewAsset();
-            AddTrack(second, "Events2", EventNode(0f, 1f, string.Empty)); // 新 Asset 有 Error
+            // 新 Asset 有结构错误（同轨道重叠）→ 阻塞整条预览。
+            AddTrack(second, "Move2",
+                PositionNode(0f, 1f, Vector3.zero, new Vector3(1f, 0f, 0f), ActTransformEndBehavior.Keep, "s-a"),
+                PositionNode(0.5f, 1f, Vector3.zero, new Vector3(1f, 0f, 0f), ActTransformEndBehavior.Keep, "s-b"));
 
             _controller.EnsurePreviewScene();
             _controller.SetAsset(first);
@@ -993,13 +1091,13 @@ namespace PowerCellStudio.Tests
             Assert.That(_controller.Time, Is.EqualTo(0.5f).Within(1e-3f));
             Assert.That(_controller.Events.Count, Is.EqualTo(1));
 
-            // 切到有 Error 的新 Act：旧会话停止、日志清、时间 0、克隆归位、新 Act 校验为 Error。
+            // 切到有结构 Error 的新 Act：旧会话停止、日志清、时间 0、克隆归位、新 Act 校验为 Error。
             _controller.SetAsset(second);
             Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error));
             Assert.That(_controller.Time, Is.EqualTo(0f));
             Assert.That(_controller.Events.Count, Is.EqualTo(0), "切换 Act 清空事件日志。");
             Assert.That(_controller.Clone.transform.localPosition, Is.EqualTo(_source.transform.localPosition));
-            Assert.That(_controller.GateReason, Does.Contain("事件 key 不能为空"));
+            Assert.That(_controller.GateReason, Does.Contain("重叠"));
             Assert.That(_controller.Runner.State, Is.EqualTo(ActRunnerState.Idle), "旧会话已停。");
 
             // 切到另一个合法新资产：回到 Idle 可播，旧日志/旧时间不泄漏。
@@ -1059,19 +1157,19 @@ namespace PowerCellStudio.Tests
             body.useGravity = false;
             body.isKinematic = false;
 
-            var loader = new RecordingMediaAssetLoader { index = 9802, AutoComplete = true };
+            var loader = SpawnTestLoader();
             var asset = NewAsset();
             AddTrack(asset, "Move", PositionNode(0f, 1f, Vector3.zero, new Vector3(4f, 0f, 0f), ActTransformEndBehavior.Keep));
             AddTrack(asset, "Events", EventNode(0.1f, 0.4f, "gate-ev", ActEventTrigger.Both));
             AddTrack(asset, "Audio", new ActAudioNode
             {
                 id = "audio", start = 0f, length = 0.5f,
-                clip = new AssetPath<AudioClip> { assetPath = "audio/gate-clip" }, volume = 0.8f
+                clip = new AssetPath<AudioClip> { assetPath = RealAudioClipPath }, volume = 0.8f
             });
             AddTrack(asset, "Vfx", new ActVfxPrefabNode
             {
                 id = "vfx", start = 0f, length = 0.5f,
-                prefab = new AssetPath<GameObject> { assetPath = "vfx/gate-prefab" }
+                prefab = new AssetPath<GameObject> { assetPath = RealPrefabAssetPath }
             });
             AddTrack(asset, "Force3D", new ActRigidbodyForceNode
             {
@@ -1088,7 +1186,7 @@ namespace PowerCellStudio.Tests
                 Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle), "Play-only 节点存在时 EditMode 预览不报 Error：" + DescribeProblems(_controller));
                 Assert.That(_controller.GateReason, Is.Null, _controller.GateReason);
                 Assert.That(_controller.CanPreview, Is.True);
-                Assert.That(loader.LoadAddresses.Count, Is.EqualTo(0), "EditMode 预览不得加载音效/特效资源。");
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "EditMode 预览不得加载音效/特效资源。");
 
                 // EditMode 预览：Transform/事件照常真实执行；音效/特效/受力不执行。
                 Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
@@ -1102,9 +1200,11 @@ namespace PowerCellStudio.Tests
                 Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(3.2f).Within(1e-2f), "动画/Transform 在 EditMode 真实执行。");
                 Assert.That(_controller.Events.Count, Is.EqualTo(2), "事件键在 EditMode 照常记录：" + DescribeLog(_controller));
 
-                Assert.That(loader.LoadAddresses.Count, Is.EqualTo(0), "EditMode 预览（含全部区间）不得发起任何资源加载。");
-                Assert.That(loader.ReleaseCalls.Count, Is.EqualTo(0));
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "EditMode 预览（含全部区间）不得发起任何资源加载。");
                 Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(0));
+                Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(0));
+                Assert.That(ActVfxPrefabNode.DiagnosticLoads, Is.EqualTo(0));
+                Assert.That(ActVfxPrefabNode.DiagnosticReleases, Is.EqualTo(0));
                 Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.EqualTo(0), "EditMode 不得播放音效。");
                 Assert.That(ActVfxPrefabNode.DiagnosticInstancesCreated, Is.EqualTo(0), "EditMode 不得实例化特效。");
                 Assert.That(ActRigidbodyForceNode.DiagnosticEditModeSkips, Is.EqualTo(0), "EditMode 门控在 CreateRuntime 就跳过受力节点，不进入施力钩子。");
@@ -1129,7 +1229,7 @@ namespace PowerCellStudio.Tests
 
                 // Stop：清理后仍无加载/无执行。
                 _controller.Stop();
-                Assert.That(loader.LoadAddresses.Count, Is.EqualTo(0));
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty);
                 Assert.That(_controller.Events.Count, Is.EqualTo(0));
                 Assert.That(_controller.Clone.GetComponent<Rigidbody>().linearVelocity, Is.EqualTo(Vector3.zero));
             }
@@ -1149,7 +1249,7 @@ namespace PowerCellStudio.Tests
             var body2d = source.AddComponent<Rigidbody2D>();
             body2d.gravityScale = 0f;
             body2d.bodyType = RigidbodyType2D.Dynamic;
-            var loader = new RecordingMediaAssetLoader { index = 9805, AutoComplete = true };
+            var loader = SpawnTestLoader();
             var asset = NewAsset();
             AddTrack(asset, "Move", PositionNode(0f, 0.5f, Vector3.zero, new Vector3(2f, 0f, 0f), ActTransformEndBehavior.Keep));
             AddTrack(asset, "Force2D", new ActRigidbody2DForceNode
@@ -1177,7 +1277,7 @@ namespace PowerCellStudio.Tests
                 Assert.That(clone2d, Is.Not.Null);
                 Assert.That(clone2d.linearVelocity, Is.EqualTo(Vector2.zero), "EditMode 不得对 2D 刚体施力。");
                 Assert.That(body2d.linearVelocity, Is.EqualTo(Vector2.zero));
-                Assert.That(loader.LoadAddresses.Count, Is.EqualTo(0), "EditMode 不得为 2D 受力加载任何资源。");
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "EditMode 不得为 2D 受力加载任何资源。");
             }
             finally
             {
@@ -1187,7 +1287,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void PlayModeOnlyNode_WithInvalidConfig_StillValidatesAndBlocksInEditMode()
+        public void PlayModeOnlyNodes_WithInvalidConfig_AreSkippedWithLocatedErrors_InEditMode()
         {
             var source = new GameObject("Act10_GateInvalidSource");
             var asset = NewAsset();
@@ -1198,31 +1298,39 @@ namespace PowerCellStudio.Tests
                 _controller.EnsurePreviewScene();
                 _controller.SetAsset(asset);
                 Assert.That(_controller.SetSource(source), Is.True);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error));
+                // 两个节点各自的配置错误都是节点局部 Error：在 EditMode 下同样报出并标红，但不阻塞整条 Act；
+                // 预览时这两个坏节点被跳过（无 AudioSource、无加载器调用、无粒子实例）。
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle), DescribeProblems(_controller));
                 Assert.That(_controller.Problems.Count, Is.GreaterThanOrEqualTo(2), DescribeProblems(_controller));
-                Assert.That(_controller.GateReason, Does.Contain("音效资源路径为空"));
-                Assert.That(_controller.Play(), Is.False);
+                Assert.That(_controller.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node &&
+                                                          p.Message.Contains("音效资源路径为空")), Is.True, DescribeProblems(_controller));
+                Assert.That(_controller.Problems.Any(p => p.BlocksPlayback), Is.False, DescribeProblems(_controller));
+                Assert.That(_controller.GateReason, Is.Null);
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), "坏节点被跳过，空时间线照常开始。");
+                Assert.That(source.GetComponentsInChildren<AudioSource>(true).Length, Is.EqualTo(0), "坏音效节点被跳过，不在克隆上挂/启用 AudioSource。");
+                Assert.That(source.GetComponentsInChildren<ParticleSystem>(true).Length, Is.EqualTo(0));
             }
             finally
             {
+                _controller.Stop();
                 Object.DestroyImmediate(source);
             }
         }
 
-        // ------------------------------------------------------------------ 7. 异步 Preparing / 失败 / 取消
+        // ------------------------------------------------------------------ 7. 真实资源同步加载 / 节点局部失败
 
         [Test]
-        public void AsyncAnimation_PreparingState_ThenPlays_AndCancelLateCallbackIsIgnored()
+        public void Animation_RealClipLoadsSynchronously_PlaysSampledClip_AndReleasesAddress()
         {
             var source = new GameObject("Act10_AnimSource");
             source.AddComponent<Animator>();
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            var loader = new RecordingAssetLoader { index = 9803, AutoComplete = false };
+            var loader = SpawnTestLoader();
             var asset = NewAsset();
             AddTrack(asset, "Anim", new ActAnimationNode
             {
                 id = "anim", start = 0f, length = 1f,
-                clip = new AssetPath<AnimationClip> { assetPath = "clips/preview.anim" }
+                clip = new AssetPath<AnimationClip> { assetPath = _testClipPath }
             });
             try
             {
@@ -1230,36 +1338,31 @@ namespace PowerCellStudio.Tests
                 _controller.EnsurePreviewScene();
                 _controller.SetAsset(asset);
                 Assert.That(_controller.SetSource(source), Is.True, _controller.LastActionMessage);
-                Assert.That(_controller.Play(), Is.True);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Preparing), "异步加载期间为 Preparing。");
-                Assert.That(_controller.Time, Is.EqualTo(0f));
-                Assert.That(_controller.GateReason, Is.Null, "Preparing 不是 Error/阻塞。");
-                Assert.That(loader.LoadAddresses.Count, Is.EqualTo(1));
-                Assert.That(loader.LoadAddresses[0], Is.EqualTo("clips/preview.anim"));
 
-                _controller.Tick(0.5f);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Preparing), "Preparing 中 Tick 不推进时间。");
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing),
+                    "真实 AnimationClip 资产同步加载：Play 返回时直接 Playing（不经过 Preparing）：" + DescribeProblems(_controller));
                 Assert.That(_controller.Time, Is.EqualTo(0f));
+                Assert.That(_controller.GateReason, Is.Null);
+                Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { _testClipPath }),
+                    "真实 UFlow 加载器记录已加载的 clip 地址。");
 
-                var pending = loader.FindPending("clips/preview.anim");
-                Assert.That(pending, Is.Not.Null);
-                pending.Complete(clip);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), "加载成功 → Playing。");
                 _controller.Tick(0.5f);
                 Assert.That(_controller.Time, Is.EqualTo(0.5f).Within(1e-3f));
                 Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f), "动画按源时间 0.5 × 10 = 5 采样。");
                 Assert.That(source.transform.localPosition.x, Is.EqualTo(0f), "源 Animator/Transform 不被写。");
 
-                // 再次播放一个异步准备 → 中途停止/释放，迟到回调不抛异常、不复活状态。
                 _controller.Stop();
-                Assert.That(loader.ReleaseSuccesses.Count, Is.EqualTo(1), "停止时释放已接受地址一次。");
-                Assert.That(_controller.Play(), Is.True);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Preparing));
-                var pending2 = loader.FindPending("clips/preview.anim");
-                Assert.That(pending2, Is.Not.Null);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Idle));
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "停止时归还已接受地址一次。");
+
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing), "Stop 后可再次同步加载并播放。");
+                Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { _testClipPath }), "重播重新加载地址。");
+
                 _controller.Dispose();
                 _controller = null;
-                Assert.DoesNotThrow(() => pending2.Complete(clip), "关窗/释放后迟到加载回调不得抛异常。");
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "关窗/Dispose 归还已接受地址。");
             }
             finally
             {
@@ -1268,36 +1371,44 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void AsyncAnimation_LoadFailure_ShowsErrorAndBlocksUntilReset()
+        public void Animation_LoadFailure_SkipsBadNode_AndSessionStillCompletes()
         {
             var source = new GameObject("Act10_AnimFail2Source");
             source.AddComponent<Animator>();
-            var loader = new RecordingAssetLoader { index = 9804, AutoComplete = false };
+            var loader = SpawnTestLoader();
+            var missingClipPath = _tempFolder + "/Act10MissingClip2.anim";
             var asset = NewAsset();
             AddTrack(asset, "Anim", new ActAnimationNode
             {
                 id = "anim", start = 0f, length = 1f,
-                clip = new AssetPath<AnimationClip> { assetPath = "clips/fail.anim" }
+                clip = new AssetPath<AnimationClip> { assetPath = missingClipPath }
             });
+            AddTrack(asset, "Move", PositionNode(0f, 1f, Vector3.zero, new Vector3(10f, 0f, 0f),
+                ActTransformEndBehavior.Keep, "move-good"));
             try
             {
                 _controller.SetAssetLoader(loader);
                 _controller.EnsurePreviewScene();
                 _controller.SetAsset(asset);
                 Assert.That(_controller.SetSource(source), Is.True);
-                Assert.That(_controller.Play(), Is.True);
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Preparing));
-                var pending = loader.FindPending("clips/fail.anim");
-                Assert.That(pending, Is.Not.Null);
-                pending.Fail();
+                Assert.That(_controller.Play(), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing),
+                    "真实加载器对缺失路径同步失败：仅坏节点被跳过，其余节点照常进入 Playing：" + DescribeProblems(_controller));
+                Assert.That(_controller.ErrorReason, Is.Null);
+                Assert.That(_controller.GateReason, Is.Null);
+                Assert.That(_controller.CanPreview, Is.True, "节点局部加载失败不再关闭预览门禁。");
+                Assert.That(_controller.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node &&
+                                                          p.Message.Contains("动画片段加载失败") && p.Message.Contains(missingClipPath)),
+                    Is.True, DescribeProblems(_controller));
+                Assert.That(_controller.Problems.Any(p => p.BlocksPlayback), Is.False, DescribeProblems(_controller));
+                Assert.That(loader.GetAllLoadedAssets(), Is.Empty, "加载失败（未受理）的地址不会被真实加载器记录。");
 
-                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Error), "加载失败进入 Error。");
-                Assert.That(_controller.ErrorReason, Does.Contain("加载失败").Or.Contain("anim"));
-                Assert.That(_controller.GateReason, Is.Not.Null);
-                Assert.That(_controller.CanPreview, Is.False, "Error 后禁止继续预览并显示原因。");
-                Assert.That(_controller.Play(), Is.False);
-                Assert.That(_controller.Seek(0.2f), Is.False);
-                Assert.That(_controller.Time, Is.EqualTo(0f));
+                _controller.Tick(0.5f);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Playing));
+                Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(5f).Within(1e-2f), "同 Act 的 Transform 节点照常执行。");
+                Assert.That(_controller.Seek(0.25f), Is.True, _controller.LastActionMessage);
+                Assert.That(_controller.State, Is.EqualTo(ActPreviewState.Paused));
+                Assert.That(_controller.Clone.transform.localPosition.x, Is.EqualTo(2.5f).Within(1e-2f));
             }
             finally
             {

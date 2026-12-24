@@ -42,7 +42,6 @@ namespace PowerCellStudio.Tests
             _asset.tracks.Clear();
             _perfTarget = Target.AddComponent<ActNumericPerfTarget>();
             _perfTarget.SetAll(5f);
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 11110 });
             ActNumericMixer.DiagnosticTargetWrites = 0;
             ActTransformChannels.DiagnosticChannelWrites = 0;
         }

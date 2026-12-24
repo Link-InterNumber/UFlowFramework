@@ -2,11 +2,15 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 using Object = UnityEngine.Object;
 
 namespace PowerCellStudio.Tests.PlayMode
@@ -21,16 +25,43 @@ namespace PowerCellStudio.Tests.PlayMode
     /// Ticket 10 PlayMode 测试：隔离 Play 模式预览宿主 <see cref="ActPreviewRuntimeHost"/>（运行时，不引用 UnityEditor）：
     /// 在临时运行时场景里克隆源、真实执行全部节点（含音效/粒子/3D/2D 受力）、不写入源对象/工作场景、
     /// 默认运行时加载器工厂入口、Dispose 清理克隆与临时场景、循环/速度参数、物理成对隔离。
+    /// 资源节点测试经 <see cref="AssetUtils.SpawnLoader"/> 注入真实 UFlow 加载器（Editor PlayMode 下为同步的
+    /// EditorFallbackLoader，按真实工程资产路径加载），不使用测试自建加载器替身。
     /// </summary>
     [TestFixture]
     public class ActPreviewPlayModeTests
     {
         private readonly List<GameObject> _owned = new List<GameObject>();
-        private readonly List<Object> _ownedObjects = new List<Object>();
         private readonly List<ActAsset> _assets = new List<ActAsset>();
         private readonly List<ActPreviewRuntimeHost> _hosts = new List<ActPreviewRuntimeHost>();
-        private PlayModeFakeAssetLoader _loader;
+        private IAssetLoader _loader;
         private int _baselineSceneCount;
+#if UNITY_EDITOR
+        /// <summary>工程内既有真实 AudioClip 资产（只读）；EditorFallbackLoader 经 AssetDatabase 同步加载。</summary>
+        private const string RealAudioClipPath = "Assets/Res/Audio/Button.wav";
+        private string _tempFolder;
+#endif
+
+#if UNITY_EDITOR
+        [OneTimeSetUp]
+        public void OneTimeSetUp()
+        {
+            _tempFolder = "Assets/__ActPreviewPMTests_" + Guid.NewGuid().ToString("N");
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(_tempFolder));
+        }
+
+        [OneTimeTearDown]
+        public void OneTimeTearDown()
+        {
+            if (!string.IsNullOrEmpty(_tempFolder) && AssetDatabase.IsValidFolder(_tempFolder))
+            {
+                AssetDatabase.DeleteAsset(_tempFolder);
+            }
+
+            AssetDatabase.Refresh();
+            _tempFolder = null;
+        }
+#endif
 
         [UnitySetUp]
         public IEnumerator SetUp()
@@ -41,7 +72,7 @@ namespace PowerCellStudio.Tests.PlayMode
             ActAnimationNode.ResetDiagnostics();
             ActRigidbodyForceNode.ResetDiagnostics();
             ActRigidbody2DForceNode.ResetDiagnostics();
-            _loader = new PlayModeFakeAssetLoader { index = 9831 };
+            _loader = AssetUtils.SpawnLoader("ActPreviewPlayModeTests");
             _baselineSceneCount = SceneManager.sceneCount;
             yield return null;
             _baselineSceneCount = SceneManager.sceneCount;
@@ -50,81 +81,84 @@ namespace PowerCellStudio.Tests.PlayMode
         [UnityTearDown]
         public IEnumerator TearDown()
         {
-            for (var i = 0; i < _hosts.Count; i++)
+            try
             {
-                if (_hosts[i] != null)
+                for (var i = 0; i < _hosts.Count; i++)
                 {
-                    try
+                    if (_hosts[i] != null)
                     {
-                        _hosts[i].Dispose();
-                    }
-                    catch (Exception exception)
-                    {
-                        Debug.LogException(exception);
-                    }
-                }
-            }
-
-            _hosts.Clear();
-            yield return null;
-            yield return null;
-
-            // 清理可能残留的临时预览运行时场景（按宿主固定根/相机/克隆对象名识别，不碰测试框架场景）。
-            for (var i = SceneManager.sceneCount - 1; i >= 0; i--)
-            {
-                var scene = SceneManager.GetSceneAt(i);
-                if (!scene.IsValid() || !scene.isLoaded)
-                {
-                    continue;
-                }
-
-                var roots = scene.GetRootGameObjects();
-                for (var r = 0; r < roots.Length; r++)
-                {
-                    if (roots[r] != null && roots[r].name == ActPreviewRuntimeHost.RootName)
-                    {
-                        SceneManager.UnloadSceneAsync(scene);
-                        break;
+                        try
+                        {
+                            _hosts[i].Dispose();
+                        }
+                        catch (Exception exception)
+                        {
+                            Debug.LogException(exception);
+                        }
                     }
                 }
-            }
 
-            for (var i = 0; i < _owned.Count; i++)
-            {
-                if (_owned[i] != null)
+                _hosts.Clear();
+                yield return null;
+                yield return null;
+
+                // 清理可能残留的临时预览运行时场景（按宿主固定根/相机/克隆对象名识别，不碰测试框架场景）。
+                for (var i = SceneManager.sceneCount - 1; i >= 0; i--)
                 {
-                    Object.Destroy(_owned[i]);
+                    var scene = SceneManager.GetSceneAt(i);
+                    if (!scene.IsValid() || !scene.isLoaded)
+                    {
+                        continue;
+                    }
+
+                    var roots = scene.GetRootGameObjects();
+                    for (var r = 0; r < roots.Length; r++)
+                    {
+                        if (roots[r] != null && roots[r].name == ActPreviewRuntimeHost.RootName)
+                        {
+                            SceneManager.UnloadSceneAsync(scene);
+                            break;
+                        }
+                    }
+                }
+
+                for (var i = 0; i < _owned.Count; i++)
+                {
+                    if (_owned[i] != null)
+                    {
+                        Object.Destroy(_owned[i]);
+                    }
+                }
+
+                _owned.Clear();
+                for (var i = 0; i < _assets.Count; i++)
+                {
+                    if (_assets[i] != null)
+                    {
+                        Object.Destroy(_assets[i]);
+                    }
+                }
+
+                _assets.Clear();
+                yield return null;
+                yield return null;
+                Time.timeScale = 1f;
+                ActAudioNode.ResetDiagnostics();
+                ActVfxPrefabNode.ResetDiagnostics();
+                ActAnimationNode.ResetDiagnostics();
+                ActRigidbodyForceNode.ResetDiagnostics();
+                ActRigidbody2DForceNode.ResetDiagnostics();
+            }
+            finally
+            {
+                // 宿主都已 Dispose（Runner 只借用注入的加载器、不负责归还）之后，测试持有的加载器由这里归还池，
+                // 保证即使中途断言失败也不会泄漏一次 Spawn。
+                if (_loader != null)
+                {
+                    AssetUtils.DeSpawnLoader(_loader);
+                    _loader = null;
                 }
             }
-
-            _owned.Clear();
-            for (var i = 0; i < _assets.Count; i++)
-            {
-                if (_assets[i] != null)
-                {
-                    Object.Destroy(_assets[i]);
-                }
-            }
-
-            _assets.Clear();
-            for (var i = 0; i < _ownedObjects.Count; i++)
-            {
-                if (_ownedObjects[i] != null)
-                {
-                    Object.Destroy(_ownedObjects[i]);
-                }
-            }
-
-            _ownedObjects.Clear();
-            yield return null;
-            yield return null;
-            Time.timeScale = 1f;
-            ActAudioNode.ResetDiagnostics();
-            ActVfxPrefabNode.ResetDiagnostics();
-            ActAnimationNode.ResetDiagnostics();
-            ActRigidbodyForceNode.ResetDiagnostics();
-            ActRigidbody2DForceNode.ResetDiagnostics();
-            _loader = null;
         }
 
         // ------------------------------------------------------------------ helpers
@@ -235,13 +269,13 @@ namespace PowerCellStudio.Tests.PlayMode
             return text;
         }
 
-        private AudioClip NewClip(float seconds, string name)
+#if UNITY_EDITOR
+        /// <summary>当前测试持有的真实加载器（EditorFallbackLoader）已加载的地址快照。</summary>
+        private List<string> LoadedAddresses()
         {
-            var samples = Mathf.Max(1, Mathf.RoundToInt(seconds * 44100f));
-            var clip = AudioClip.Create(name, samples, 1, 44100, false);
-            _ownedObjects.Add(clip);
-            return clip;
+            return _loader == null ? new List<string>() : new List<string>(_loader.GetAllLoadedAssets());
         }
+#endif
 
         // ------------------------------------------------------------------ 1. 克隆/临时场景隔离 + 真实内核
 
@@ -433,6 +467,7 @@ namespace PowerCellStudio.Tests.PlayMode
 
         // ------------------------------------------------------------------ 3. Play-only 节点：音效 / 粒子真实执行
 
+#if UNITY_EDITOR
         [UnityTest]
         public IEnumerator Host_PlayOnlyNodes_RealAudioAndVfx_ExecuteOnlyOnClone_AndCleanUp()
         {
@@ -448,14 +483,19 @@ namespace PowerCellStudio.Tests.PlayMode
             _owned.Add(sourceChild);
             sourceChild.transform.SetParent(source.transform, false);
 
-            var clip = NewClip(1.0f, "Act10PM_Clip");
-            Assert.That(clip, Is.Not.Null);
-            var prefab = new GameObject("Act10PM_VfxPrefab");
-            _owned.Add(prefab);
+            // 真实资产：工程内既有 AudioClip + 临时工程 Prefab（含一个真实 ParticleSystem）。Editor PlayMode 下的
+            // EditorFallbackLoader 按实际 Assets 路径用 AssetDatabase.LoadAssetAtPath 同步加载。
+            var clip = AssetDatabase.LoadAssetAtPath<AudioClip>(RealAudioClipPath);
+            Assert.That(clip, Is.Not.Null, "真实 AudioClip 资产必须存在：" + RealAudioClipPath);
+            var prefabPath = _tempFolder + "/Act10PM_VfxPrefab.prefab";
+            var prefabRoot = new GameObject("Act10PM_VfxPrefab");
+            _owned.Add(prefabRoot);
             var prefabChild = new GameObject("Fx0");
-            prefabChild.transform.SetParent(prefab.transform, false);
+            prefabChild.transform.SetParent(prefabRoot.transform, false);
             var ps = prefabChild.AddComponent<ParticleSystem>();
             var main = ps.main;
+            // PlayMode 里 ParticleSystem 默认 playOnAwake 会立刻开始播放；Unity 禁止对正在播放的系统设置 duration。
+            // 先关掉 playOnAwake 并完全停止，再配置 duration/startLifetime 等，最后按 08 语义把 playOnAwake 打开并保存为 Prefab。
             main.playOnAwake = false;
             ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
             main.duration = 0.3f;
@@ -466,27 +506,32 @@ namespace PowerCellStudio.Tests.PlayMode
             var emission = ps.emission;
             emission.enabled = true;
             emission.rateOverTime = 8f;
-            main.playOnAwake = true; // 08 语义：VFX Prefab 进入区间时被实例化并真实播放（模板自身 playOnAwake 决定）。
-            ps.Play();
-
-            _loader.AutoComplete = true;
-            _loader.AutoFail = false;
-            _loader.DefaultClip = clip;
-            _loader.DefaultPrefab = prefab;
+            // 08 语义：VFX Prefab 进入区间时被实例化并真实播放（模板自身 playOnAwake 随资产保存，克隆实例激活时自行播放）。
+            main.playOnAwake = true;
+            var prefab = PrefabUtility.SaveAsPrefabAsset(prefabRoot, prefabPath);
+            Assert.That(prefab, Is.Not.Null, "临时 VFX Prefab 资产应保存成功：" + prefabPath);
+            Assert.That(AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath), Is.Not.Null,
+                "临时 VFX Prefab 必须能按路径被真实加载器加载：" + prefabPath);
 
             var asset = NewAsset(
                 new ActAudioNode
                 {
                     id = "audio", start = 0f, length = 0.5f, volume = 0.6f, loop = true,
-                    clip = new AssetPath<AudioClip> { assetPath = "audio/pm-preview.wav" }
+                    clip = new AssetPath<AudioClip> { assetPath = RealAudioClipPath }
                 },
                 new ActVfxPrefabNode
                 {
                     id = "vfx", start = 0f, length = 0.5f, speedMultiplier = 1f,
-                    prefab = new AssetPath<GameObject> { assetPath = "vfx/pm-preview.prefab" }
+                    prefab = new AssetPath<GameObject> { assetPath = prefabPath }
                 });
             var host = StartHost(source, asset);
             Assert.That(host.Succeeded, Is.True, "音效/特效节点在 Play 模式可成功启动：" + DescribeState(host));
+            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Playing),
+                "真实资产同步加载完成后直接进入 Playing：" + DescribeState(host));
+            Assert.That(LoadedAddresses(), Is.EquivalentTo(new[] { RealAudioClipPath, prefabPath }),
+                "真实加载器记录的正是两个节点请求的工程资产地址。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1), "音效节点向真实加载器请求一次。");
+            Assert.That(ActVfxPrefabNode.DiagnosticLoads, Is.EqualTo(1), "特效节点向真实加载器请求一次。");
             host.Runner.AutoUpdate = false;
 
             host.Runner.Tick(0f);
@@ -496,7 +541,7 @@ namespace PowerCellStudio.Tests.PlayMode
             var cloneAudio = cloneSources[0];
             Assert.That(cloneAudio, Is.Not.SameAs(sourceAudio));
             Assert.That(cloneAudio.isPlaying, Is.True, "音效节点在 Play 预览中真实开始播放。");
-            Assert.That(cloneAudio.clip, Is.SameAs(clip));
+            Assert.That(cloneAudio.clip, Is.EqualTo(clip), "节点播放的是真实 AudioClip 资产。");
             Assert.That(cloneAudio.volume, Is.EqualTo(0.6f).Within(1e-4f));
             Assert.That(cloneAudio.loop, Is.True);
             Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.EqualTo(1));
@@ -522,7 +567,6 @@ namespace PowerCellStudio.Tests.PlayMode
             Assert.That(ActVfxPrefabNode.DiagnosticInstancesCreated, Is.EqualTo(1));
             Assert.That(source.transform.childCount, Is.EqualTo(1), "源对象下不得出现特效实例。");
             Assert.That(source.transform.GetChild(0).name, Is.EqualTo("SourceOnlyChild"));
-            Assert.That(_loader.LoadAddresses, Is.EquivalentTo(new[] { "audio/pm-preview.wav", "vfx/pm-preview.prefab" }));
 
             host.Runner.Tick(0.6f); // 越过 [0,0.5) 末尾 → 自然完成并清理
             Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Idle), DescribeState(host));
@@ -541,8 +585,10 @@ namespace PowerCellStudio.Tests.PlayMode
             }
 
             Assert.That(afterInstances, Is.EqualTo(0));
-            Assert.That(_loader.ReleaseSuccesses, Is.EquivalentTo(new[] { "audio/pm-preview.wav", "vfx/pm-preview.prefab" }),
-                "完成/清理时归还加载器地址一次。");
+            Assert.That(LoadedAddresses(), Is.Empty,
+                "完成/清理时真实加载器归还两个已接受地址（EditorFallbackLoader 移除已加载键）。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "完成/清理时音效地址恰好归还一次。");
+            Assert.That(ActVfxPrefabNode.DiagnosticReleases, Is.EqualTo(1), "完成/清理时特效地址恰好归还一次。");
             Assert.That(sourceAudio.isPlaying, Is.False);
             Assert.That(sourceAudio.volume, Is.EqualTo(0.25f));
             Assert.That(source.transform.childCount, Is.EqualTo(1));
@@ -552,6 +598,7 @@ namespace PowerCellStudio.Tests.PlayMode
             yield return null;
             Assert.That(SceneManager.sceneCount, Is.EqualTo(_baselineSceneCount));
         }
+#endif
 
         // ------------------------------------------------------------------ 4. 3D / 2D 受力真实执行 + 物理隔离
 
@@ -663,60 +710,81 @@ namespace PowerCellStudio.Tests.PlayMode
         {
             IAssetLoader loader = null;
             Assert.DoesNotThrow(() => loader = ActPreviewRuntimeHost.SpawnDefaultLoader());
-            Assert.That(loader, Is.Not.Null, "默认入口必须返回可用加载器（池未初始化时回退真实 ResourceAssetLoader）。");
+            Assert.That(loader, Is.Not.Null, "默认入口必须返回可用加载器（池未初始化时创建 AssetUtils 的 Editor fallback 池）。");
             Assert.That(loader.spawned, Is.True, "返回的加载器应已初始化（spawned=true）。");
             Assert.DoesNotThrow(() => ActPreviewRuntimeHost.ReleaseDefaultLoader(loader));
+            Assert.That(loader.spawned, Is.False, "归还后加载器已回到池中（spawned=false）。");
             Assert.DoesNotThrow(() => ActPreviewRuntimeHost.ReleaseDefaultLoader(null), "释放 null 安全。");
             yield return null;
         }
 
-        // ------------------------------------------------------------------ 6. 异步资源加载受控（Preparing）
+        // ------------------------------------------------------------------ 6. 真实资源同步加载（重播 / Stop / Dispose 归还地址）
 
+#if UNITY_EDITOR
         [UnityTest]
-        public IEnumerator Host_AsyncAudio_PreparingThenPlays_AndDisposeDuringPreparingIsSafe()
+        public IEnumerator Host_Audio_RealAssetLoadsSynchronously_ReplaysAndReleasesAddressOnStopAndDispose()
         {
-            var source = NewGameObject("Act10PM_AsyncAudioSource");
+            var source = NewGameObject("Act10PM_SyncAudioSource");
             var sourceAudio = source.AddComponent<AudioSource>();
             sourceAudio.playOnAwake = false;
-            var clip = NewClip(1.0f, "Act10PM_AsyncClip");
-            _loader.AutoComplete = false;
-            _loader.AutoFail = false;
-            _loader.DefaultClip = clip;
+            sourceAudio.Stop(); // 新建的 AudioSource 默认 playOnAwake=true；显式停下来，源才是真正空闲的。
+            Assert.That(sourceAudio.isPlaying, Is.False, "源对象的 AudioSource 在预览启动前是空闲的。");
+            var clip = AssetDatabase.LoadAssetAtPath<AudioClip>(RealAudioClipPath);
+            Assert.That(clip, Is.Not.Null, "真实 AudioClip 资产必须存在：" + RealAudioClipPath);
             var asset = NewAsset(new ActAudioNode
             {
                 id = "audio", start = 0f, length = 0.4f, volume = 0.5f,
-                clip = new AssetPath<AudioClip> { assetPath = "audio/async-preview.wav" }
+                clip = new AssetPath<AudioClip> { assetPath = RealAudioClipPath }
             });
 
             var host = StartHost(source, asset);
-            Assert.That(host.Succeeded, Is.True, "异步加载请求本身应成功：" + DescribeState(host));
-            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Preparing), "异步加载期间 Runner 状态为 Preparing。");
+            Assert.That(host.Succeeded, Is.True, "真实资产同步加载请求应成功：" + DescribeState(host));
+            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Playing),
+                "Editor Fallback 加载器同步完成：Start 返回时已在 Playing，不会停在 Preparing：" + DescribeState(host));
             Assert.That(host.CurrentTime, Is.EqualTo(0f));
-            Assert.That(host.Runner.AutoUpdate, Is.True);
-            yield return null;
-            yield return null;
-            Assert.That(host.CurrentTime, Is.EqualTo(0f), "Preparing 阶段时间不推进。");
-            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(LoadedAddresses(), Is.EquivalentTo(new[] { RealAudioClipPath }), "真实加载器记录节点请求的地址。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.EqualTo(0), "首次 Tick 前尚未进入区间。");
+            host.Runner.AutoUpdate = false;
 
-            var pending = _loader.Loads.Find(l => l.Address == "audio/async-preview.wav");
-            Assert.That(pending, Is.Not.Null);
-            pending.Complete(clip);
-            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Playing), "加载成功后自动进入 Playing：" + DescribeState(host));
+            host.Runner.Tick(0f);
+            var cloneAudio = host.Clone.GetComponent<AudioSource>();
+            Assert.That(cloneAudio, Is.Not.Null);
+            Assert.That(cloneAudio.clip, Is.EqualTo(clip), "音效节点播放真实 AudioClip 资产。");
+            Assert.That(cloneAudio.isPlaying, Is.True, "克隆上的 AudioSource 真实开始播放。");
+            Assert.That(cloneAudio.volume, Is.EqualTo(0.5f).Within(1e-4f));
+            Assert.That(sourceAudio.isPlaying, Is.False, "源对象的 AudioSource 不被播放。");
 
-            // 再起一个异步预览并在 Preparing 时 Dispose：迟到回调可能抛异常/泄漏。
-            var host2 = StartHost(source, asset);
-            Assert.That(host2.RunnerState, Is.EqualTo(ActRunnerState.Preparing));
-            var pending2 = _loader.Loads.Find(l => l.Address == "audio/async-preview.wav" && !l.Completed && !l.Failed);
-            Assert.That(pending2, Is.Not.Null);
-            host2.Dispose();
-            Assert.DoesNotThrow(() => pending2.Complete(clip), "Dispose 后迟到加载回调不得抛异常。");
-            yield return null;
-            yield return null;
-            Assert.That(host2.IsDisposed, Is.True);
+            host.Runner.Tick(0.5f); // 越过 0.4 末尾 → 自然完成
+            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Idle), DescribeState(host));
+            Assert.That(ActAudioNode.DiagnosticActivePlaybacks, Is.EqualTo(0), "自然完成后无声音残留。");
+            Assert.That(LoadedAddresses(), Is.Empty, "自然完成时归还已接受地址。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1));
 
-            host.Dispose();
+            // 重播：同一注入加载器再次同步加载地址；Stop 时归还一次。
+            Assert.That(host.Runner.Play(asset), Is.True, "重播应成功：" + DescribeState(host));
+            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Playing), "重播同样同步完成。");
+            Assert.That(LoadedAddresses(), Is.EquivalentTo(new[] { RealAudioClipPath }), "重播重新加载地址。");
+            host.Runner.Tick(0f);
+            Assert.That(host.Clone.GetComponent<AudioSource>().isPlaying, Is.True);
+            host.Runner.Stop();
+            Assert.That(host.RunnerState, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(LoadedAddresses(), Is.Empty, "Stop 归还已接受地址。");
+
+            // 再起一轮并在活动期间 Dispose：同步加载场景下没有待处理回调，释放安全且归还地址。
+            Assert.That(host.Runner.Play(asset), Is.True);
+            host.Runner.Tick(0f);
+            Assert.That(LoadedAddresses(), Is.EquivalentTo(new[] { RealAudioClipPath }));
+            Assert.DoesNotThrow(() => host.Dispose(), "持有真实加载器时 Dispose 安全。");
+            Assert.That(host.IsDisposed, Is.True);
+            Assert.That(host.Clone, Is.Null);
+            Assert.That(LoadedAddresses(), Is.Empty, "Dispose 归还已接受地址。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(3), "三次会话各加载一次地址。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(3), "自然完成 / Stop / Dispose 各归还一次。");
             yield return null;
             yield return null;
+            Assert.That(SceneManager.sceneCount, Is.EqualTo(_baselineSceneCount));
         }
+#endif
     }
 }

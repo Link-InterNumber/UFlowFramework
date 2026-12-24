@@ -424,10 +424,15 @@ namespace PowerCellStudio.Tests
                 var problems = ActValidator.Validate(Asset, Target);
                 Assert.That(problems.Any(p => p.IsError && p.NodeId == "anim" && p.Message.Contains("speedMultiplier")), Is.True, Describe(problems));
 
-                UseSyncClip(_clipAsset);
-                Assert.That(Runner.Play(Asset), Is.False, "The window/validator gate and runtime both reject invalid speedMultiplier.");
-                Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-                Assert.That(Loader.LoadAddresses, Is.Empty, "No load starts for an invalid node.");
+                Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+                Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "非法 speedMultiplier 只禁用该节点，不阻塞整条。");
+                Assert.That(Runner.LastError, Is.Null);
+                Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                    p.NodeId == "anim" && p.Message.Contains("speedMultiplier")), Is.True,
+                    Describe(Runner.Problems));
+                Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "No clip load starts for an invalid node.");
+                Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
+                Runner.Stop();
 
                 // Fix through the serialized path -> display recovers and the same asset plays.
                 node.speedMultiplier = 1f;
@@ -436,6 +441,8 @@ namespace PowerCellStudio.Tests
                 Assert.That(ActValidator.Validate(Asset, Target).Any(p => p.IsError), Is.False, Describe(ActValidator.Validate(Asset, Target)));
                 Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
                 Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+                Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "The fixed node loads the real clip asset.");
+                Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { _clipPath }));
             }
         }
 

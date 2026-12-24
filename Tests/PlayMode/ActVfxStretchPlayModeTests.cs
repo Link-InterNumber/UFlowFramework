@@ -10,12 +10,14 @@ using UnityEngine.TestTools;
 
 namespace PowerCellStudio.Tests.PlayMode
 {
+#if UNITY_EDITOR
     /// <summary>
     /// 08 时长拉伸实测证据（PlayMode，真实 ParticleSystem）：
     ///  - 同一特效节点 length 2s vs 4s（同一 Prefab D=2.0s、speedMultiplier=1、新会话）：
     ///    simulationSpeed 分别为 1.0 与 0.5（2:1）；真实等待 ~0.8s 后粒子系统 `ParticleSystem.time` 的推进量也按 2:1 变化
     ///    （length=2s 的粒子跑得更快、length=4s 的跑一半速度）；
     ///  - live 改 length 2s → 4s：同一实例内模拟速度减半，后半段真实时间推进量约为前半段一半；
+    ///  - Prefab 为临时真实 .prefab 资产，节点经 AssetUtils.SpawnLoader()（EditorFallbackLoader）按 Assets/... 路径同步加载；
     ///  - 所有原始读数写入 `.scratch/act-editor-rebuild/evidence/08-stretch-playmode.txt`。
     /// </summary>
     public class ActVfxStretchPlayModeTests : PlayModeAudioVfxTestBase
@@ -65,8 +67,7 @@ namespace PowerCellStudio.Tests.PlayMode
             var emission = ps.emission;
             emission.enabled = true;
             emission.rateOverTime = rateOverTime;
-            main.playOnAwake = true;
-            ps.Play();
+            main.playOnAwake = true; // 随保存的 Prefab 资产生效：克隆实例激活时自行开始播放（源对象不播放）。
             return root;
         }
 
@@ -75,10 +76,9 @@ namespace PowerCellStudio.Tests.PlayMode
         {
             // 一个 ParticleSystem：main.duration=2.0、startDelay=0 → D=2.0s；speedMultiplier=1。
             // 发射频率 40/s、寿命 0.5s：稳态粒子数 ≈ 20×simulationSpeed（长度 2s 约 20 个、4s 约 10 个），可同时观察粒子数量差异。
-            var prefab = Track(NewStretchPrefab("Act08PM_Stretch", NaturalDuration, 40f, 0.5f));
-            var node = Vfx("stretch", "fx/stretch.prefab", 0f, 2f, 1f);
+            var prefabPath = SaveVfxPrefab(Track(NewStretchPrefab("Act08PM_Stretch", NaturalDuration, 40f, 0.5f)), "Act08PM_Stretch");
+            var node = Vfx("stretch", prefabPath, 0f, 2f, 1f);
             AddTrack(node);
-            UseSyncPrefab(prefab);
 
             var evidence = new StringBuilder();
             evidence.AppendLine("Act 08 时长拉伸 PlayMode 实测证据（真实 Unity ParticleSystem，非模拟）");
@@ -178,6 +178,9 @@ namespace PowerCellStudio.Tests.PlayMode
             var liveDelta2 = livePs.time - liveTime2;
             Runner.Stop();
             Assert.That(VfxInstances().Count, Is.Zero);
+            Assert.That(LoadedAddresses(), Is.Empty);
+            Assert.That(ActVfxPrefabNode.DiagnosticReleases, Is.EqualTo(3), "三次会话（L=2、L=4、live）各 Release 一次。");
+            Assert.That(ActVfxPrefabNode.DiagnosticLoads, Is.EqualTo(3));
             Assert.That(liveDelta1, Is.GreaterThan(0.05f));
             Assert.That(liveDelta2, Is.GreaterThan(0.02f));
             var liveRatio = liveDelta1 / liveDelta2;
@@ -203,4 +206,5 @@ namespace PowerCellStudio.Tests.PlayMode
             }
         }
     }
+#endif
 }

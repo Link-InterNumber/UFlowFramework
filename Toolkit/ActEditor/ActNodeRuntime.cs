@@ -77,7 +77,11 @@ namespace PowerCellStudio.Act
             NodeSlot = nodeSlot;
         }
 
-        /// <summary>通过共享校验上下文报告阻塞性错误。Report a blocking problem through the shared sink.</summary>
+        /// <summary>
+        /// 通过共享校验上下文报告节点局部错误：编译期报该错误只禁用并跳过该节点，其余节点照常预览/播放
+        /// （结构/全局错误由内建校验器用 <see cref="ActNodeValidationContext.StructuralError"/> 报告）。
+        /// Report a node-local problem; compilation skips this node without blocking the rest of the Act.
+        /// </summary>
         public void Error(string message) => Validation.Error(message);
 
         /// <summary>通过共享校验上下文报告警告。Report a warning through the shared sink.</summary>

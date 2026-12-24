@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using UnityEditor;
@@ -10,266 +9,6 @@ using UnityEngine;
 
 namespace PowerCellStudio.Tests
 {
-    /// <summary>
-    /// 07 动画节点测试用可控假加载器（IAssetLoader 注入/工厂接缝）：记录 LoadAsync/Release 调用，
-    /// 默认挂起请求，测试用 <see cref="PendingAnimationLoad.Complete"/>/<see cref="PendingAnimationLoad.Fail"/>
-    /// 手动完成/失败（可乱序、可迟到），也支持同步完成/失败（<see cref="AutoComplete"/>/<see cref="AutoFail"/>）
-    /// 与 <see cref="ThrowOnLoad"/> 同步抛异常。
-    /// </summary>
-    public sealed class RecordingAssetLoader : IAssetLoader
-    {
-        public int index { get; set; } = 9800;
-        public bool spawned { get; private set; }
-        public string tag { get; set; }
-
-        public int InitCalls { get; private set; }
-        public int DeinitCalls { get; private set; }
-
-        /// <summary>全部 T 版 LoadAsync 的地址（按调用顺序）。Every LoadAsync&lt;T&gt; address in call order.</summary>
-        public readonly List<string> LoadAddresses = new List<string>();
-
-        /// <summary>动画片段（AnimationClip）加载请求，按发起顺序；含已完成/失败的请求。</summary>
-        public readonly List<PendingAnimationLoad> Loads = new List<PendingAnimationLoad>();
-
-        /// <summary>非 AnimationClip 类型的加载地址（当前节点不应产生）。Non-animation loads.</summary>
-        public readonly List<string> OtherLoads = new List<string>();
-
-        /// <summary>每次 IAssetLoader.Release(address) 调用（含返回 false 的重复释放）。Every Release call.</summary>
-        public readonly List<string> ReleaseCalls = new List<string>();
-
-        /// <summary>Release 时确实移除了已加载地址的调用（一次加载只成功归还一次）。Release calls that removed an accepted address.</summary>
-        public readonly List<string> ReleaseSuccesses = new List<string>();
-
-        public AnimationClip DefaultClip;
-        public Func<string, AnimationClip> ClipProvider;
-        public bool AutoComplete;
-        public bool AutoFail;
-        public Exception ThrowOnLoad;
-
-        /// <summary>
-        /// 按地址选择“同步完成”（模拟真实加载器的缓存命中 / 已完成的 handle）：返回 true 的地址在
-        /// <see cref="LoadAsync{T}"/> 内同步调用 onSuccess；其余地址保持 pending，由测试手动完成。
-        /// 与 <see cref="AutoComplete"/>/<see cref="AutoFail"/> 独立（二者为全局开关）。
-        /// Per-address synchronous completion predicate (simulates a real loader cache hit).
-        /// </summary>
-        public Func<string, bool> SyncCompleteWhen;
-
-        private readonly List<string> _loaded = new List<string>();
-
-        public void Init()
-        {
-            spawned = true;
-            InitCalls++;
-        }
-
-        public void Deinit()
-        {
-            spawned = false;
-            DeinitCalls++;
-        }
-
-        public bool Release(string address)
-        {
-            ReleaseCalls.Add(address);
-            if (_loaded.Remove(address))
-            {
-                ReleaseSuccesses.Add(address);
-                return true;
-            }
-
-            return false;
-        }
-
-        public bool IsLoading(string address)
-        {
-            for (var i = 0; i < Loads.Count; i++)
-            {
-                var load = Loads[i];
-                if (!load.Completed && !load.Failed && string.Equals(load.Address, address, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        public bool IsAnyLoading()
-        {
-            for (var i = 0; i < Loads.Count; i++)
-            {
-                var load = Loads[i];
-                if (!load.Completed && !load.Failed)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        public int PendingCount
-        {
-            get
-            {
-                var count = 0;
-                for (var i = 0; i < Loads.Count; i++)
-                {
-                    var load = Loads[i];
-                    if (!load.Completed && !load.Failed)
-                    {
-                        count++;
-                    }
-                }
-
-                return count;
-            }
-        }
-
-        public PendingAnimationLoad LastLoad => Loads.Count == 0 ? null : Loads[Loads.Count - 1];
-
-        public PendingAnimationLoad FindPending(string address)
-        {
-            for (var i = 0; i < Loads.Count; i++)
-            {
-                var load = Loads[i];
-                if (!load.Completed && !load.Failed && string.Equals(load.Address, address, StringComparison.Ordinal))
-                {
-                    return load;
-                }
-            }
-
-            return null;
-        }
-
-        public void LoadAsync<T>(string address, OnLoadSuccess<T> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadAddresses.Add(address);
-            if (typeof(T) != typeof(AnimationClip))
-            {
-                OtherLoads.Add(address);
-                return;
-            }
-
-            var load = new PendingAnimationLoad
-            {
-                Address = address,
-                Owner = this,
-                Success = clip => onSuccess?.Invoke((T)(object)clip),
-                Failure = onFail
-            };
-            Loads.Add(load);
-
-            if (ThrowOnLoad != null)
-            {
-                var exception = ThrowOnLoad;
-                ThrowOnLoad = null;
-                throw exception;
-            }
-
-            if (AutoFail)
-            {
-                FailRequest(load);
-            }
-            else if (AutoComplete || (SyncCompleteWhen != null && SyncCompleteWhen(address)))
-            {
-                CompleteRequest(load, ClipProvider != null ? ClipProvider(address) : DefaultClip);
-            }
-        }
-
-        internal void CompleteRequest(PendingAnimationLoad load, AnimationClip clip)
-        {
-            if (load == null || load.Completed || load.Failed)
-            {
-                return;
-            }
-
-            load.Completed = true;
-            if (clip != null)
-            {
-                _loaded.Add(load.Address);
-            }
-
-            load.InvokeSuccess(clip);
-        }
-
-        internal void FailRequest(PendingAnimationLoad load)
-        {
-            if (load == null || load.Completed || load.Failed)
-            {
-                return;
-            }
-
-            load.Failed = true;
-            load.InvokeFailure();
-        }
-
-#if !UNITY_WEBGL
-        public Task<T> LoadTask<T>(string address) where T : UnityEngine.Object => Task.FromResult<T>(null);
-#endif
-
-        public LoaderYieldInstruction<T> LoadAsYieldInstruction<T>(string address) where T : UnityEngine.Object => null;
-
-        public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
-        {
-            OtherLoads.Add(address);
-        }
-
-        public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            OtherLoads.Add(address);
-        }
-
-        public void LoadAllAsync<T>(string label, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            OtherLoads.Add(label);
-        }
-
-#if UNITY_EDITOR
-        public IEnumerable<string> GetAllLoadedAssets()
-        {
-            return new List<string>(_loaded);
-        }
-#endif
-    }
-
-    /// <summary>一次动画片段加载请求的句柄；可乱序完成/失败，也可在会话取消后迟到调用。</summary>
-    public sealed class PendingAnimationLoad
-    {
-        public string Address;
-        public bool Completed { get; internal set; }
-        public bool Failed { get; internal set; }
-
-        internal RecordingAssetLoader Owner;
-        internal Action<AnimationClip> Success;
-        internal OnLoadFailed Failure;
-
-        /// <summary>模拟加载成功（可传 null 验证空资源失败路径）。Complete with a clip (null simulates an empty asset).</summary>
-        public void Complete(AnimationClip clip = null)
-        {
-            Owner?.CompleteRequest(this, clip);
-        }
-
-        /// <summary>模拟加载失败回调。Invoke the loader's failure callback.</summary>
-        public void Fail()
-        {
-            Owner?.FailRequest(this);
-        }
-
-        internal void InvokeSuccess(AnimationClip clip)
-        {
-            Success?.Invoke(clip);
-        }
-
-        internal void InvokeFailure()
-        {
-            Failure?.Invoke();
-        }
-    }
-
     /// <summary>UI Toolkit 测试辅助：模拟点击真实 Button（调用其 Clickable 的 Invoke，等价一次真实点击）。</summary>
     public static class ActAnimationUiTest
     {
@@ -306,17 +45,22 @@ namespace PowerCellStudio.Tests
 
     /// <summary>
     /// 07 动画节点测试基类：每个测试一个临时目标 + Animator（原 controller 指向夹具级临时 AnimatorController 资产，
-    /// 可在测试里改 enabled/applyRootMotion/cullingMode），一个内存 ActAsset，一个注入的可控假加载器。
-    /// 临时 controller 资产在 OneTimeTearDown 删除；不改任何既有 Animator Controller 资产。
+    /// 可在测试里改 enabled/applyRootMotion/cullingMode）、一个内存 ActAsset，以及一个由
+    /// <see cref="AssetUtils.SpawnLoader"/> 借来的真实池化 <c>EditorFallbackLoader</c>（注入 Runner；Runner 只借用不归还，
+    /// 由本基类 TearDown 归还池）。节点 clip 一律指向 <see cref="TempFolder"/> 下按需创建的真实临时 .anim 资产
+    /// （<see cref="CreateTempClipPath"/> / <see cref="CreateTempZeroLengthClip"/>），TearDown 删除；不改任何既有资源。
     /// </summary>
     public abstract class ActAnimationTestBase : ActRuntimeTestBase
     {
         private string _tempFolder;
+        private readonly List<string> _tempClipPaths = new List<string>();
+        private readonly List<IAssetLoader> _extraLoaders = new List<IAssetLoader>();
+        private readonly List<ActRunner> _extraRunners = new List<ActRunner>();
 
         protected string TempFolder => _tempFolder;
         protected RuntimeAnimatorController OriginalController { get; private set; }
         protected Animator Animator { get; private set; }
-        protected RecordingAssetLoader Loader { get; private set; }
+        protected IAssetLoader Loader { get; private set; }
         protected ActAsset Asset { get; private set; }
 
         [OneTimeSetUp]
@@ -339,6 +83,9 @@ namespace PowerCellStudio.Tests
             AssetDatabase.Refresh();
             _tempFolder = null;
             OriginalController = null;
+            _tempClipPaths.Clear();
+            _extraLoaders.Clear();
+            _extraRunners.Clear();
         }
 
         [SetUp]
@@ -355,13 +102,70 @@ namespace PowerCellStudio.Tests
             Animator.applyRootMotion = true;
             Animator.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
 
-            Loader = new RecordingAssetLoader { index = 9800 };
+            // Real pooled EditorFallbackLoader: loads real Assets/... clip paths synchronously inside LoadAsync.
+            Loader = AssetUtils.SpawnLoader();
             Runner.SetAssetLoader(Loader);
         }
 
         [TearDown]
         public void AnimationTearDown()
         {
+            // Extra runners first, while the loaders they were injected with are still spawned.
+            for (var i = 0; i < _extraRunners.Count; i++)
+            {
+                var runner = _extraRunners[i];
+                if (runner == null)
+                {
+                    continue;
+                }
+
+                runner.Stop();
+                runner.Dispose();
+            }
+
+            _extraRunners.Clear();
+
+            if (Runner != null)
+            {
+                Runner.Stop();
+                Runner.SetAssetLoader(null);
+                Runner.SetLoaderFactory(null, null);
+            }
+
+            for (var i = 0; i < _extraLoaders.Count; i++)
+            {
+                var loader = _extraLoaders[i];
+                if (loader != null && loader.spawned)
+                {
+                    AssetUtils.DeSpawnLoader(loader);
+                }
+            }
+
+            _extraLoaders.Clear();
+
+            // The base loader is injected (borrowed by Runner): TearDown owns returning it to the pool.
+            if (Loader != null)
+            {
+                if (Loader.spawned)
+                {
+                    AssetUtils.DeSpawnLoader(Loader);
+                }
+
+                Loader = null;
+            }
+
+            // Per-test temporary clip assets: delete after all sessions/loaders have released them.
+            for (var i = 0; i < _tempClipPaths.Count; i++)
+            {
+                var clipPath = _tempClipPaths[i];
+                if (!string.IsNullOrEmpty(clipPath) && AssetDatabase.LoadMainAssetAtPath(clipPath) != null)
+                {
+                    AssetDatabase.DeleteAsset(clipPath);
+                }
+            }
+
+            _tempClipPaths.Clear();
+
             if (Asset != null)
             {
                 Undo.ClearUndo(Asset);
@@ -376,7 +180,6 @@ namespace PowerCellStudio.Tests
             }
 
             Asset = null;
-            Loader = null;
             Animator = null;
             ActAnimationNode.ResetDiagnostics();
         }
@@ -405,43 +208,128 @@ namespace PowerCellStudio.Tests
             };
         }
 
-        /// <summary>让注入的假加载器同步完成所有请求（返回同一个 clip）。</summary>
-        protected void UseSyncClip(AnimationClip clip)
+        // ---------------------------------------------------------------- 真实临时 AnimationClip 资产
+
+        /// <summary>TempFolder 下给定文件名的工程路径（Assets/...）；尚未创建的地址也可用于缺失资源失败路径。</summary>
+        protected string TempClipPath(string fileName)
         {
-            Loader.AutoComplete = true;
-            Loader.AutoFail = false;
-            Loader.DefaultClip = clip;
-            Loader.ClipProvider = null;
+            return TempFolder + "/" + fileName;
         }
 
-        /// <summary>让注入的假加载器同步完成所有请求，并按地址返回不同 clip。</summary>
-        protected void UseSyncClips(Func<string, AnimationClip> provider)
+        /// <summary>
+        /// 把线性 localPosition.x 0→endValue（自然时长 duration）的 AnimationClip 存为 TempFolder 下的临时 .anim 资产并
+        /// 返回真实工程路径。EditorFallbackLoader 只按真实 Assets/... 路径同步 LoadAssetAtPath，所以节点 clip 必须指向它。
+        /// </summary>
+        protected string CreateTempClipPath(string fileName, float duration = 1f, float endValue = 10f,
+            WrapMode wrapMode = WrapMode.ClampForever, string clipName = null)
         {
-            Loader.AutoComplete = true;
-            Loader.AutoFail = false;
-            Loader.ClipProvider = provider;
+            var path = TempClipPath(fileName);
+            if (AssetDatabase.LoadMainAssetAtPath(path) != null)
+            {
+                AssetDatabase.DeleteAsset(path);
+            }
+
+            var clip = AnimationTestClips.LinearPositionX(duration, endValue,
+                clipName ?? Path.GetFileNameWithoutExtension(fileName), wrapMode);
+            AssetDatabase.CreateAsset(clip, path);
+            _tempClipPaths.Add(path);
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+            var loaded = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+            Assert.That(loaded, Is.Not.Null, "Temporary AnimationClip asset must load: " + path);
+            Assert.That(loaded.length, Is.EqualTo(duration).Within(1e-3f),
+                "Temporary clip natural duration must equal the requested duration (" + path + ").");
+            if (loaded.wrapMode != wrapMode)
+            {
+                // Some import paths do not persist the wrap mode of a freshly created asset; keep the fixture's intent.
+                loaded.wrapMode = wrapMode;
+                EditorUtility.SetDirty(loaded);
+                AssetDatabase.SaveAssetIfDirty(loaded);
+            }
+
+            return path;
         }
 
-        /// <summary>改用 Runner 自有加载器工厂（fake 创建/归还接缝），返回创建记录；归还记录写入 released。</summary>
-        protected List<RecordingAssetLoader> UseOwnedLoaderFactory(out List<RecordingAssetLoader> released,
-            bool autoComplete = false, AnimationClip defaultClip = null, bool autoFail = false)
+        /// <summary>读取已创建的临时 AnimationClip 资产（用于断言自然时长等）。</summary>
+        protected AnimationClip LoadTempClip(string path)
+        {
+            var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+            Assert.That(clip, Is.Not.Null, "Temporary AnimationClip asset must load: " + path);
+            return clip;
+        }
+
+        /// <summary>创建只有一个 t=0 关键帧的零时长临时片段（自然时长 D=0）；用于 D=0 警告与安全采样测试。</summary>
+        protected string CreateTempZeroLengthClip(string fileName, float value = 5f,
+            string channel = AnimationTestClips.PositionXChannel)
+        {
+            var path = TempClipPath(fileName);
+            if (AssetDatabase.LoadMainAssetAtPath(path) != null)
+            {
+                AssetDatabase.DeleteAsset(path);
+            }
+
+            var clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(fileName) };
+            clip.SetCurve(string.Empty, typeof(Transform), channel, new AnimationCurve(new Keyframe(0f, value)));
+            AssetDatabase.CreateAsset(clip, path);
+            _tempClipPaths.Add(path);
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+            var loaded = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+            Assert.That(loaded, Is.Not.Null, "Temporary zero-length AnimationClip asset must load: " + path);
+            Assert.That(loaded.length, Is.EqualTo(0f).Within(1e-6f),
+                "A single key at t=0 yields a zero-length asset clip.");
+            return path;
+        }
+
+        /// <summary>TempFolder 下一个确定不存在（或不是 AnimationClip）的地址，供缺失资源失败路径使用。</summary>
+        protected string MissingClipPath(string fileName = "Missing_Act07.anim")
+        {
+            var path = TempClipPath(fileName);
+            if (AssetDatabase.LoadMainAssetAtPath(path) != null)
+            {
+                AssetDatabase.DeleteAsset(path);
+            }
+
+            return path;
+        }
+
+        // ---------------------------------------------------------------- 真实池化加载器
+
+        /// <summary>额外借一个池化加载器（多 Runner 场景）；TearDown 在 Runner 停止后归还池。</summary>
+        protected IAssetLoader SpawnTestLoader()
+        {
+            var loader = AssetUtils.SpawnLoader();
+            _extraLoaders.Add(loader);
+            return loader;
+        }
+
+        /// <summary>创建由基类跟踪的额外 Runner；TearDown 会先 Stop/Dispose 它再归还隔离的加载器。</summary>
+        protected ActRunner NewTrackedRunner(string name, out GameObject go)
+        {
+            var runner = NewRunner(name, out go);
+            _extraRunners.Add(runner);
+            return runner;
+        }
+
+        /// <summary>
+        /// 改用 Runner 自有加载器工厂（真实池化 EditorFallbackLoader）：每次 Play 创建/归还的加载器记录到 created/released，
+        /// 归还时走 AssetUtils.DeSpawnLoader 回池；返回 created 列表供断言每会话恰好创建/归还一次。TearDown 会停止会话，
+        /// 把仍活跃的自有加载器经同一 release 回调归还。
+        /// </summary>
+        protected List<IAssetLoader> UseOwnedLoaderFactory(out List<IAssetLoader> released)
         {
             Runner.SetAssetLoader(null);
-            var created = new List<RecordingAssetLoader>();
-            released = new List<RecordingAssetLoader>();
+            var created = new List<IAssetLoader>();
+            released = new List<IAssetLoader>();
             var list = released;
             Runner.SetLoaderFactory(() =>
             {
-                var loader = new RecordingAssetLoader
-                {
-                    index = 9900 + created.Count,
-                    AutoComplete = autoComplete,
-                    AutoFail = autoFail,
-                    DefaultClip = defaultClip
-                };
+                var loader = AssetUtils.SpawnLoader(nameof(ActRunner));
                 created.Add(loader);
                 return loader;
-            }, loader => list.Add((RecordingAssetLoader)loader));
+            }, loader =>
+            {
+                list.Add(loader);
+                AssetUtils.DeSpawnLoader(loader);
+            });
             return created;
         }
 

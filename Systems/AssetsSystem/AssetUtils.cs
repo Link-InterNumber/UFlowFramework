@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using System.IO;
+using PowerCellStudio.EditorLoader;
 
 namespace PowerCellStudio
 {
@@ -40,7 +41,9 @@ namespace PowerCellStudio
         public static void Init(MonoBehaviour coroutineRunner, Action callBack, LoadMode loadMode = LoadMode.Addressable)
         {
             _loadMode = loadMode;
+            _loaderYieldInstructionPool?.Dispose();
             _loaderYieldInstructionPool = new LoaderYieldInstructionPool();
+            _batchLoaderPool?.Dispose();
             _batchLoaderPool = new PoolableObjectPool(() => new AssetBatchLoader(), 10, 100);
             switch (_loadMode)
             {
@@ -65,6 +68,7 @@ namespace PowerCellStudio
                     _assetManager.Init(coroutineRunner, callBack);
                     break;
             }
+            _assetLoaderPool?.Dispose();
             _assetLoaderPool = new AssetLoaderPool(_assetManager.CreateLoader);
         }
 
@@ -89,7 +93,16 @@ namespace PowerCellStudio
         /// <returns>资源加载器实例。<para>Asset loader instance.</para></returns>
         public static IAssetLoader SpawnLoader(string tag= "")
         {
+#if UNITY_EDITOR
+            if (_assetLoaderPool == null)
+            {
+                AssetLogger.LogWarning("The standard asset loading pipeline is not active. Using the fallback loader.");
+                _assetLoaderPool = new AssetLoaderPool(() => new EditorFallbackLoader());
+            }
+            return _assetLoaderPool.Spawn(tag);
+#else
             return _assetLoaderPool?.Spawn(tag) ?? new ResourceAssetLoader();
+#endif
         }
 
         /// <summary>
@@ -99,7 +112,10 @@ namespace PowerCellStudio
         /// <param name="loader">要回收的加载器。<para>Loader to despawn.</para></param>
         public static void DeSpawnLoader(IAssetLoader assetLoader)
         {
-            _assetLoaderPool?.DeSpawn(assetLoader);
+            if (_assetLoaderPool != null)
+                _assetLoaderPool.DeSpawn(assetLoader);
+            else
+                assetLoader?.Deinit();
         }
         
         /// <summary>
@@ -158,6 +174,13 @@ namespace PowerCellStudio
         /// <returns>下载处理句柄。<para>Download handler.</para></returns>
         public static AssetBatchLoader SpawnBatchLoader(IAssetLoader loader, IList<string> labels, Action onComplete, bool isConcurrent = false)
         {
+            if (_batchLoaderPool == null)
+            {
+                var newHandler = new AssetBatchLoader();
+                newHandler.OnSpawn();
+                newHandler.Prepare(loader, labels, onComplete, isConcurrent);
+                return newHandler;
+            }
             var handler = _batchLoaderPool.Get() as AssetBatchLoader;
             handler.Prepare(loader, labels, onComplete, isConcurrent);
             return handler;
@@ -171,9 +194,61 @@ namespace PowerCellStudio
         public static void DespawnBatchLoader(AssetBatchLoader handler)
         {
             if (handler == null) return;
+            if (_batchLoaderPool == null)
+            {
+                handler.OnDeSpawn();
+                handler.Dispose();
+                return;
+            }
             _batchLoaderPool.Release(handler);
         }
+        
+        public static LoaderYieldInstruction<T> GetLoadHandler<T>(string path, bool autoRelease = false) where T : class
+        {
+            if (_loaderYieldInstructionPool == null)
+            {
+                var newHandler = new LoaderYieldInstruction<T>(path);
+                return newHandler;
+            }
+            var handler = _loaderYieldInstructionPool.Get<T>(path);
+            if (autoRelease)
+            {
+                handler.AddAutoReleaseHandle(h =>
+                {
+                    _loaderYieldInstructionPool.Release<T>(h);
+                });
+            }
+            return handler;
+        }
+        
+        public static void ReleaseLoadHandler<T>(ILoaderYieldInstruction item) where T : class
+        {
+            if (item == null) return;
+            if (item.autoRelease)
+            {
+                AssetLogger.LogError("Trying to release a handler that is already set to auto-release. This may indicate a logic error.");
+                item.Dispose();
+                return;
+            }
+            if (_loaderYieldInstructionPool == null)
+            {
+                item.Dispose();
+                return;
+            }
+            _loaderYieldInstructionPool.Release<T>(item);
+        }
 
+        public static void PreloadAsset(string address)
+        {
+            _assetManager?.PreloadAsset(address);
+        }
+
+        public static void ClearUnusedAsset()
+        {
+            _assetManager?.ClearUnusedAsset();
+            Resources.UnloadUnusedAssets();
+        }
+        
         public static string EditorCheckPath(string paths)
         {
             if (paths.Contains('\\'))
@@ -184,7 +259,7 @@ namespace PowerCellStudio
             }
             return paths;
         }
-
+        
         public static string CombinePaths(params string[] paths)
         {
             if (paths == null || paths.Length == 0)
@@ -233,42 +308,6 @@ namespace PowerCellStudio
             return new string(pathBuffer.Slice(0, position));
         }
 
-        public static LoaderYieldInstruction<T> GetLoadHandler<T>(string path, bool autoRelease = false) where T : class
-        {
-            var handler = _loaderYieldInstructionPool.Get<T>(path);
-            if (autoRelease)
-            {
-                handler.AddAutoReleaseHandle(h =>
-                {
-                    _loaderYieldInstructionPool.Release<T>(h);
-                });
-            }
-            return handler;
-        }
-        
-        public static void ReleaseLoadHandler<T>(ILoaderYieldInstruction item) where T : class
-        {
-            if (item == null) return;
-            if (item.autoRelease)
-            {
-                AssetLogger.LogError("Trying to release a handler that is already set to auto-release. This may indicate a logic error.");
-                item.Dispose();
-                return;
-            }
-            _loaderYieldInstructionPool.Release<T>(item);
-        }
-
-        public static void PreloadAsset(string address)
-        {
-            _assetManager?.PreloadAsset(address);
-        }
-
-        public static void ClearUnusedAsset()
-        {
-            _assetManager?.ClearUnusedAsset();
-            Resources.UnloadUnusedAssets();
-        }
-
         public static string BuildRemoteUrl(string fileName)
         {
             if (string.IsNullOrWhiteSpace(fileName) || Path.IsPathRooted(fileName))
@@ -288,6 +327,7 @@ namespace PowerCellStudio
             }
             return $"{_remotePath.TrimEnd('/')}/{string.Join("/", segments)}";
         }
+        
         public static bool TryGetSubAssetName(string path, out string mainPath, out string subAssetName)
         {
             mainPath = null;

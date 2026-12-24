@@ -237,11 +237,16 @@ namespace PowerCellStudio.Tests
             runner.AutoUpdate = false;
             try
             {
-                Assert.That(runner.Play(_asset), Is.False, "World Scale must block playback.");
-                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Error));
+                Assert.That(runner.Play(_asset), Is.True, Describe(runner.Problems));
+                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing), "World Scale 只禁用该节点，不阻塞整条。");
+                Assert.That(runner.LastError, Is.Null);
+                Assert.That(runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                    p.NodeId == "panel-edit" && p.Message.Contains("世界")), Is.True,
+                    Describe(runner.Problems));
                 runner.Tick(0.5f);
+                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing), "被跳过的坏节点不影响时间线推进。");
                 runner.Stop();
-                Assert.That(_transform.localScale, Is.EqualTo(new Vector3(2f, 3f, 4f)), "Rejected World Scale must not write localScale.");
+                Assert.That(_transform.localScale, Is.EqualTo(new Vector3(2f, 3f, 4f)), "Disabled World Scale node must not write localScale.");
             }
             finally
             {

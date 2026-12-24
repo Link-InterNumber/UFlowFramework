@@ -25,7 +25,6 @@ namespace PowerCellStudio.Tests
             _asset.tracks.Clear();
             _target = Target.AddComponent<ActNumericTestTarget>();
             _target.ResetValues();
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9505 });
             ActNumericMixer.DiagnosticTargetWrites = 0;
         }
 
@@ -335,16 +334,23 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void Play_IsRejectedWhenValidationFails_AndSucceedsAfterFix()
+        public void Play_ValidationError_DisablesOnlyBadNode_AndSucceedsAfterFix()
         {
             var bad = Numeric("bad-node", "speedRenamed", 0, 10, 0f, 1f);
             Track(bad);
 
-            Assert.That(Runner.Play(_asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "bad-node" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
+            Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "节点局部校验 Error 只禁用该节点，不阻塞整条。");
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                 p.NodeId == "bad-node" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
                                                  p.Message.Contains("speedRenamed")), Is.True, DescribeProblems(Runner.Problems));
-            Assert.That(_target.speed, Is.EqualTo(1f), "Rejected Play must not write any target field.");
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "坏节点被跳过，时间线仍按 Duration 推进。");
+            Assert.That(Runner.CurrentTime, Is.EqualTo(0.5f).Within(1e-4f));
+            Assert.That(_target.speed, Is.EqualTo(1f), "被禁用节点不得写入任何目标字段。");
 
             bad.fieldName = "speed";
             Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));

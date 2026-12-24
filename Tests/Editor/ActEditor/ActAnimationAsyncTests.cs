@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
@@ -9,70 +8,59 @@ using UnityEngine;
 namespace PowerCellStudio.Tests
 {
     /// <summary>
-    /// 07 动画节点异步资源准备接缝（fake IAssetLoader + Runner 注入/工厂）：
-    ///  - Prepare 阶段一次发起全部（不同地址）动画加载；全部成功后才进入 Playing（含与其他异步节点共同门禁）；
-    ///  - 加载失败 → State=Error（带节点/路径定位、不挂起、已接受资源释放、loader 归还一次）；
-    ///  - Stop/重播/Dispose 中断 Preparing 后迟到成功/失败回调被忽略（token/session 间隔），不改新会话或已释放状态；
-    ///  - 加载器工厂每会话创建/归还一次、注入加载器不归还；节点在 Dispose 时对已接受地址 Release 一次（不重复/不泄漏）；
-    ///  - 同步成功/同步失败、null 资源、加载器抛异常、共享地址只加载/释放一次、Replay/再 Play。
+    /// 07 动画节点资源准备接缝（真实池化 <c>EditorFallbackLoader</c>，经 <see cref="AssetUtils.SpawnLoader"/> 借入/归还）：
+    ///  - Prepare 阶段同步加载所有不同地址的真实临时 clip 资产；全部就绪后才进入 Playing（其他异步节点仍可把会话门禁在 Preparing）；
+    ///  - 缺失/错误类型地址同步失败 → 只禁用该节点（带节点/完整路径定位、不挂起、不阻塞其余节点，时间线照常到 Duration）；
+    ///    失败地址从未被接受：不 Release、不留在加载器已加载集合中；已接受地址在会话结束时 Release 一次；
+    ///  - Stop/Dispose/重播打断 Preparing 时已接受的 clip 与自有加载器恰好归还一次，迟到回调被忽略；
+    ///  - 加载器工厂每会话创建/归还一次（真实池化加载器）、注入加载器不归还；共享地址只加载/释放一次；Replay/再 Play。
     /// </summary>
     public class ActAnimationAsyncTests : ActAnimationTestBase
     {
-        private static readonly AnimationClip ClipA = AnimationTestClips.LinearPositionX(1f, 10f, "clipA");
-        private static readonly AnimationClip ClipB = AnimationTestClips.LinearPositionX(1f, 20f, "clipB");
+        private static void AssertNodeError(ActRunner runner, string nodeId, int trackIndex, int nodeIndex,
+            params string[] fragments)
+        {
+            var matches = runner.Problems.Where(p => p.IsError && p.NodeId == nodeId).ToList();
+            Assert.That(matches.Count, Is.EqualTo(1),
+                "Expected exactly one error for node " + nodeId + ": " + Describe(runner.Problems));
+            var error = matches[0];
+            Assert.That(error.Scope, Is.EqualTo(ActProblemScope.Node), "node-local scope");
+            Assert.That(error.BlocksPlayback, Is.False, "node-local error must not block the Act");
+            Assert.That(error.TrackIndex, Is.EqualTo(trackIndex));
+            Assert.That(error.NodeIndex, Is.EqualTo(nodeIndex));
+            for (var i = 0; i < fragments.Length; i++)
+            {
+                Assert.That(error.Message, Does.Contain(fragments[i]), error.Message);
+            }
+        }
 
         [Test]
-        public void Prepare_AllLoadsStartTogether_PlayOnlyAfterEveryClipReady()
+        public void Prepare_DistinctClips_LoadSynchronously_PlayStartsReady_AndBothNodesPlay()
         {
-            AddTrack(Animation("a", "a.anim", 0f, 0.5f)); // rate = 1/0.5 = 2
-            AddTrack(Animation("b", "b.anim", 0.5f, 0.5f)); // rate = 2
+            var pathA = CreateTempClipPath("a.anim", 1f, 10f, clipName: "clipA");
+            var pathB = CreateTempClipPath("b.anim", 1f, 20f, clipName: "clipB");
+            AddTrack(Animation("a", pathA, 0f, 0.5f)); // rate = 1/0.5 = 2
+            AddTrack(Animation("b", pathB, 0.5f, 0.5f)); // rate = 2
+
             var states = new List<ActRunnerState>();
             Runner.StateChanged += r => states.Add(r.State);
             var started = 0;
             Runner.Started += _ => started++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing }));
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { "a.anim", "b.anim" }),
-                "Prepare initiates every animation clip load at once.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2));
-            Assert.That(Loader.PendingCount, Is.EqualTo(2));
-            Assert.That(started, Is.Zero, "Started fires only after all clips are ready.");
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
-            AssertAnimatorOriginal("while preparing");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-
-            // While preparing: ticks / seek / physics steps are ignored; no node enters or evaluates.
-            Runner.Tick(0.5f);
-            Runner.PhysicsStep(0.02f);
-            Assert.That(Runner.Seek(0.25f), Is.False, "Seek is rejected while Preparing.");
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.Zero);
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            Assert.That(Loader.PendingCount, Is.EqualTo(2));
-            Assert.That(Loader.Loads[0].Completed, Is.False);
-            Assert.That(Loader.Loads[1].Completed, Is.False);
-
-            // Out-of-order completion: B ready first, A still pending -> still Preparing, nothing enters.
-            Loader.Loads[1].Complete(ClipB);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
-                "One ready clip must not start playback before every load is ready.");
-            Assert.That(started, Is.Zero);
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("B ready but A pending");
-
-            // A ready -> all ready -> Playing (outside Tick, from the async callback).
-            Loader.Loads[0].Complete(ClipA);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "EditorFallbackLoader settles both loads synchronously inside Play.");
+            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Playing }),
+                "Synchronous fallback loads never leave Play in Preparing.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Prepare loads each distinct clip address once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { pathA, pathB }),
+                "Both accepted clip paths are held by the loader while the session is alive.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero, "Nothing is released while the session is alive.");
             Assert.That(started, Is.EqualTo(1));
-            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Playing }));
             Assert.That(Runner.CurrentTime, Is.Zero);
+            AssertAnimatorOriginal("before the first Tick; all clips ready");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero,
                 "Entering is driven by the first Tick, not by Prepare completion.");
-            AssertAnimatorOriginal("Playing but before first Tick");
 
             Runner.Tick(0.25f); // A active: local 0.25 -> source 0.5 -> x 5
             AssertX(5f, "A t=0.25");
@@ -87,73 +75,99 @@ namespace PowerCellStudio.Tests
             Runner.Tick(0.05f); // t=1.0 -> B local 0.5 -> u=1 settles then exits; end, restored
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             AssertAnimatorOriginal("after completion");
-            Assert.That(Loader.ReleaseCalls, Is.EquivalentTo(new[] { "a.anim", "b.anim" }),
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2),
                 "Each accepted clip is released exactly once at session end.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EquivalentTo(new[] { "a.anim", "b.anim" }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
         }
 
         [Test]
         public void Prepare_GateAlsoWaitsForOtherAsyncNodes()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
             var probe = new KernelProbeNode { id = "probe", tag = "p", start = 0f, length = 1f, asyncPrepare = true, log = false };
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
             AddTrack(probe);
+            var started = 0;
+            Runner.Started += _ => started++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
+                "The async probe keeps the session preparing after the clip loaded synchronously.");
             var runtime = probe.LastRuntime;
             Assert.That(runtime, Is.Not.Null);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "The animation clip already loaded synchronously.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "The accepted clip is held while the probe is still preparing.");
+            Assert.That(started, Is.Zero, "Started fires only after every node is ready.");
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.Zero);
+            Assert.That(runtime.EnterCalls, Is.Zero);
+            AssertAnimatorOriginal("while preparing on the probe");
 
-            // Animation clip ready first; the kernel probe is still preparing -> still Preparing, nothing enters.
-            Loader.Loads[0].Complete(clip);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
-                "A ready clip must not start playback while another node is still preparing.");
+            // While preparing: ticks / seek / physics steps are ignored; no node enters or evaluates.
+            Runner.Tick(0.5f);
+            Runner.PhysicsStep(0.02f);
+            Assert.That(Runner.Seek(0.25f), Is.False, "Seek is rejected while Preparing.");
+            Assert.That(Runner.CurrentTime, Is.Zero);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             Assert.That(runtime.EnterCalls, Is.Zero);
-            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.Zero);
 
             runtime.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.CurrentTime, Is.Zero);
+            AssertAnimatorOriginal("Playing but before first Tick");
             Runner.Tick(0.25f);
-            AssertAnimatorTakenOver("after both async nodes are ready");
+            AssertAnimatorTakenOver("after both the sync clip load and the async probe are ready");
             AssertX(2.5f, "t=0.25");
             Assert.That(runtime.EnterCalls, Is.EqualTo(1));
             Runner.Stop();
             AssertAnimatorOriginal("after Stop");
-            var graphsAfterFirstPart = ActAnimationNode.DiagnosticGraphsCreated;
-            Assert.That(graphsAfterFirstPart, Is.EqualTo(1), "First part created exactly one graph.");
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1), "First part created exactly one graph.");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.EqualTo(2), "Enter + t=0 settle on the first part.");
 
-            // Reverse order: probe ready first; the clip is still loading -> still Preparing.
+            // Reverse node order: the probe is prepared first and stays pending; the animation clip (prepared second)
+            // still loads synchronously and is accepted, but must not start playback until the probe completes.
+            Asset.tracks.Clear();
+            var probe2 = new KernelProbeNode { id = "probe2", tag = "p2", start = 0f, length = 1f, asyncPrepare = true, log = false };
+            AddTrack(probe2);
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            var runtime2 = probe.LastRuntime;
-            Assert.That(runtime2, Is.Not.SameAs(runtime));
-            runtime2.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
-                "A ready kernel probe must not start playback while the animation clip is still loading.");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(graphsAfterFirstPart),
-                "No graph is created while the animation clip is still loading.");
-            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.EqualTo(2),
-                "Only the first part's 2 evaluations (enter + t=0 settle) have happened.");
+                "Probe first: the sync clip load must still wait for the pending probe.");
+            var runtime2 = probe2.LastRuntime;
+            Assert.That(runtime2, Is.Not.Null);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "The second session loads the clip synchronously.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
             Assert.That(runtime2.EnterCalls, Is.Zero);
-            Loader.Loads[1].Complete(clip);
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1), "No graph while the probe is still pending.");
+            runtime2.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
             Runner.Tick(0.5f);
             AssertX(5f, "t=0.5 after reverse-order readiness");
             AssertAnimatorTakenOver("reverse-order readiness");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(graphsAfterFirstPart + 1));
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
             Runner.Stop();
             AssertAnimatorOriginal("after final Stop");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
         }
 
         [Test]
-        public void Prepare_Failure_ReportsNodeAndPath_EntersError_ReleasesReadySiblingClipAndOwnedLoaderOnce()
+        public void Prepare_Failure_DisablesOnlyFailingNode_ShowsNodeAndPath_ReadySiblingStillPlays_ReleasesAtEnd()
         {
+            var clipAPath = CreateTempClipPath("a.anim", 1f, 10f, clipName: "clipA");
+            var missingPath = MissingClipPath("b.anim");
             var created = UseOwnedLoaderFactory(out var released);
-            AddTrack(Animation("a", "a.anim", 0f, 0.5f));
-            AddTrack(Animation("b", "b.anim", 0.5f, 0.5f));
+            AddTrack(Animation("a", clipAPath, 0f, 0.5f));
+            AddTrack(Animation("b", missingPath, 0.5f, 0.5f));
             var states = new List<ActRunnerState>();
             Runner.StateChanged += r => states.Add(r.State);
             var failed = 0;
@@ -164,189 +178,213 @@ namespace PowerCellStudio.Tests
             Runner.Completed += _ => completed++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "Only B is disabled; A loaded synchronously, so the session starts Playing.");
+            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Playing }));
             Assert.That(created.Count, Is.EqualTo(1));
             var loader = created[0];
             Assert.That(Runner.AssetLoader, Is.SameAs(loader));
-            Assert.That(loader.LoadAddresses, Is.EqualTo(new[] { "a.anim", "b.anim" }));
-
-            // A's clip arrives and is accepted; B is still pending.
-            loader.Loads[0].Complete(ClipA);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-
-            // B fails -> Error (synchronous decision inside the async callback, outside Tick).
-            loader.Loads[1].Fail();
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Error }));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(started, Is.Zero);
+            Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipAPath }),
+                "The ready sibling is accepted; the missing address is never loaded.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            Assert.That(failed, Is.Zero, "A node-local failure does not fire Failed.");
+            Assert.That(started, Is.EqualTo(1));
             Assert.That(completed, Is.Zero);
             Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "b" && p.TrackIndex == 1 && p.NodeIndex == 0 &&
-                                                p.Message.Contains("动画片段加载失败") && p.Message.Contains("b.anim")), Is.True,
-                Describe(Runner.Problems));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "a"), Is.False, "The ready sibling did not fail.");
-            Assert.That(Runner.LastError, Does.Contain("轨道 2").And.Contain("节点 1").And.Contain("b.anim"), Runner.LastError);
-            Assert.That(loader.ReleaseCalls, Is.EqualTo(new[] { "a.anim" }),
-                "The accepted sibling clip is released once; the failed address was never accepted.");
-            Assert.That(loader.ReleaseSuccesses, Is.EqualTo(new[] { "a.anim" }));
-            Assert.That(released.Count, Is.EqualTo(1), "The owned loader is returned exactly once on prepare failure.");
-            Assert.That(released[0], Is.SameAs(loader));
-            Assert.That(Runner.AssetLoader, Is.Null);
+            AssertNodeError(Runner, "b", 1, 0, "动画片段加载失败", missingPath);
+            Assert.That(Runner.Problems.Any(p => p.NodeId == "a"), Is.False, "The ready sibling did not fail.");
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(Runner.LastError, Is.Null, "A node-local failure does not set LastError.");
+            Assert.That(released.Count, Is.Zero, "The owned loader is still borrowed while the session plays.");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             AssertAnimatorOriginal("after prepare failure");
 
-            // Stop after the failure: no double release; problems cleared.
+            // The ready sibling A still plays for real; B never enters.
+            Runner.Tick(0.25f); // A active: local 0.25 -> source 0.5 -> x 5
+            AssertX(5f, "A t=0.25 after sibling B was disabled");
+            AssertAnimatorTakenOver("A active after B disabled");
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1));
+            Runner.Tick(0.25f); // t=0.5 -> A exits and restores; B (disabled, [0.5,1.0)) never enters
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "B's end still stretches the timeline to 1.0s.");
+            AssertAnimatorOriginal("after A exited");
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            Runner.Tick(0.5f); // t=1.0 -> natural completion (B's boundary is skipped)
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
+                "The accepted sibling clip is released once at session end; the failed address was never accepted.");
+            Assert.That(released.Count, Is.EqualTo(1), "The owned loader is returned exactly once at natural end.");
+            Assert.That(released[0], Is.SameAs(loader));
+            Assert.That(loader.spawned, Is.False, "The returned owned loader was despawned back to the pool.");
+            Assert.That(Runner.AssetLoader, Is.Null);
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1), "B never created a graph.");
+
+            // Stop after completion: no double release; problems cleared.
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(loader.ReleaseCalls.Count, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
             Assert.That(released.Count, Is.EqualTo(1));
             Assert.That(Runner.Problems, Is.Empty);
             Assert.That(Runner.LastError, Is.Null);
         }
 
         [Test]
-        public void Prepare_Failure_WithPendingSibling_LateSuccessIgnored_NoReleaseForUnacceptedClip()
+        public void Prepare_Failure_WithSiblingAtLaterInterval_DisablesOnlyFailingNode_SiblingStillPlays_AndOnlyAcceptedClipReleased()
         {
-            var created = UseOwnedLoaderFactory(out var released);
-            AddTrack(Animation("a", "a.anim", 0f, 0.5f));
-            AddTrack(Animation("b", "b.anim", 0.5f, 0.5f));
+            var missingPath = MissingClipPath("a.anim");
+            var clipBPath = CreateTempClipPath("b.anim", 1f, 20f, clipName: "clipB");
+            AddTrack(Animation("a", missingPath, 0f, 0.5f));
+            AddTrack(Animation("b", clipBPath, 0.5f, 0.5f));
             var failed = 0;
+            var started = 0;
+            var completed = 0;
             Runner.Failed += _ => failed++;
+            Runner.Started += _ => started++;
+            Runner.Completed += _ => completed++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            var loader = created[0];
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-
-            // A fails first while B is still pending -> session fails immediately.
-            loader.Loads[0].Fail();
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            var problemCount = Runner.Problems.Count;
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "a" && p.Message.Contains("a.anim")), Is.True,
-                Describe(Runner.Problems));
-            Assert.That(loader.PendingCount, Is.EqualTo(1), "B's request was still in flight when the session failed.");
-            Assert.That(released.Count, Is.EqualTo(1));
-
-            // Late success for the cancelled sibling request: ignored completely.
-            loader.Loads[1].Complete(ClipB);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "A's missing asset only disables A; B is accepted synchronously and the session starts.");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(completed, Is.Zero);
+            Assert.That(Runner.LastError, Is.Null);
             Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(Runner.Problems.Count, Is.EqualTo(problemCount), "Late success must not add problems to the failed session.");
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(loader.ReleaseCalls, Is.Empty, "The cancelled pending clip was never accepted, so no Release(address) is issued.");
-            Assert.That(loader.ReleaseSuccesses, Is.Empty);
+            AssertNodeError(Runner, "a", 0, 0, "动画片段加载失败", missingPath);
+            Assert.That(Runner.Problems.Count(p => p.IsError), Is.EqualTo(1),
+                "Only the failing node reports an error: " + Describe(Runner.Problems));
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "Only B's address was accepted.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipBPath }),
+                "Only the accepted sibling is held by the loader.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("after late success on the failed session");
-            Assert.That(released.Count, Is.EqualTo(1));
+            AssertAnimatorOriginal("before the first Tick");
 
-            // Further late callbacks are still ignored.
-            loader.Loads[1].Fail();
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Runner.Problems.Count, Is.EqualTo(problemCount));
-            Assert.That(loader.ReleaseCalls, Is.Empty);
+            Runner.Tick(0.25f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero,
+                "B has not entered yet at t=0.25; A's interval is skipped.");
+            Runner.Tick(0.25f); // t=0.5 -> B enters (local 0 -> x=0)
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1));
+            AssertX(0f, "B at t=0.5 entry");
+            AssertAnimatorTakenOver("B active");
+            Runner.Tick(0.25f); // t=0.75 -> local 0.25 -> source 0.5 -> clipB (20) x = 10
+            AssertX(10f, "B at t=0.75");
+            Runner.Tick(0.25f); // t=1.0 -> B exits, natural completion
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            AssertAnimatorOriginal("after B completed");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Only the accepted clip is released once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(released.Count, Is.EqualTo(1), "Stop after failure never returns the loader again.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Stop after completion never releases again.");
             Assert.That(Runner.Problems, Is.Empty);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
-        public void SyncLoaderFailure_PlayReturnsFalse_EntersError_ReportsLocation_AndReturnsLoaderOnce()
+        public void SyncLoaderFailure_DisablesOnlyThatNode_PlayStillStarts_ReportsLocation_AndReturnsLoaderAtEnd()
         {
-            var created = UseOwnedLoaderFactory(out var released, autoFail: true);
-            AddTrack(Animation("anim", "missing.anim", 0f, 1f));
+            var missingPath = MissingClipPath("missing.anim");
+            var created = UseOwnedLoaderFactory(out var released);
+            AddTrack(Animation("anim", missingPath, 0f, 1f));
             var failed = 0;
             var started = 0;
+            var completed = 0;
             Runner.Failed += _ => failed++;
             Runner.Started += _ => started++;
+            Runner.Completed += _ => completed++;
 
-            Assert.That(Runner.Play(Asset), Is.False, "A synchronous load failure settles during Play: Play returns false.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(started, Is.Zero);
+            Assert.That(Runner.Play(Asset), Is.True, "A missing asset disables only that node; Play still starts.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
             Assert.That(created.Count, Is.EqualTo(1));
-            Assert.That(released.Count, Is.EqualTo(1), "The owned loader is returned once after a synchronous prepare failure.");
-            Assert.That(released[0], Is.SameAs(created[0]));
-            Assert.That(Runner.AssetLoader, Is.Null);
-            Assert.That(created[0].LoadAddresses, Is.EqualTo(new[] { "missing.anim" }));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
-                                                p.Message.Contains("动画片段加载失败") && p.Message.Contains("missing.anim")), Is.True,
-                Describe(Runner.Problems));
-            Assert.That(Runner.LastError, Does.Contain("missing.anim").And.Contain("轨道 1").And.Contain("节点 1"), Runner.LastError);
-            Assert.That(created[0].ReleaseCalls, Is.Empty, "Nothing was accepted, so no Release(address) is issued.");
+            Assert.That(released.Count, Is.Zero, "The session is alive: the owned loader is still borrowed.");
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
+            Assert.That(created[0].GetAllLoadedAssets(), Is.Empty, "A missing asset is never accepted into the loader.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            AssertNodeError(Runner, "anim", 0, 0, "动画片段加载失败", missingPath);
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
             Assert.That(Runner.CurrentTime, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             AssertAnimatorOriginal("after synchronous load failure");
 
+            // The all-disabled timeline still runs to its Duration and completes safely.
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(released.Count, Is.EqualTo(1), "The owned loader is returned once at natural end.");
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created[0].spawned, Is.False, "The returned owned loader was despawned back to the pool.");
+            Assert.That(Runner.AssetLoader, Is.Null);
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero, "Nothing was accepted, so nothing is released.");
+            AssertAnimatorOriginal("after the disabled-only timeline completed");
+
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(released.Count, Is.EqualTo(1), "Repeated cleanup never returns the loader twice.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
         }
 
         [Test]
-        public void Prepare_LoaderThrows_ReportedAsLocatedErrorWithPath_NotHung()
+        public void Prepare_WrongTypeAsset_DisablesOnlyThatNode_NotAccepted_AndSessionCompletesSafely()
         {
-            Runner.SetAssetLoader(null);
-            var created = new List<RecordingAssetLoader>();
-            var released = new List<RecordingAssetLoader>();
-            Runner.SetLoaderFactory(() =>
-            {
-                var loader = new RecordingAssetLoader { index = 9950, ThrowOnLoad = new InvalidOperationException("boom-loader") };
-                created.Add(loader);
-                return loader;
-            }, loader => released.Add((RecordingAssetLoader)loader));
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            // The fixture's AnimatorController asset has a real Assets/... path but is not an AnimationClip: wrong-type load.
+            var wrongTypePath = TempFolder + "/Original.controller";
+            Assert.That(AssetDatabase.LoadAssetAtPath<AnimationClip>(wrongTypePath), Is.Null,
+                "The fixture's AnimatorController asset must not load as an AnimationClip.");
+            AddTrack(Animation("anim", wrongTypePath, 0f, 1f));
             var failed = 0;
             var started = 0;
+            var completed = 0;
             Runner.Failed += _ => failed++;
             Runner.Started += _ => started++;
-
-            Assert.That(Runner.Play(Asset), Is.False, "A loader exception during Prepare must fail the session, not escape or hang.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(started, Is.Zero);
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
-                                                p.Message.Contains("动画片段加载失败") && p.Message.Contains("clip.anim") &&
-                                                p.Message.Contains("boom-loader")), Is.True, Describe(Runner.Problems));
-            Assert.That(released.Count, Is.EqualTo(1));
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("after loader exception");
-        }
-
-        [Test]
-        public void CompleteWithNullClip_TreatedAsLoadFailure_NotReady()
-        {
-            var created = UseOwnedLoaderFactory(out var released);
-            AddTrack(Animation("anim", "null.anim", 0f, 1f));
-            var failed = 0;
-            var started = 0;
-            Runner.Failed += _ => failed++;
-            Runner.Started += _ => started++;
+            Runner.Completed += _ => completed++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            created[0].Loads[0].Complete(null);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(started, Is.Zero);
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.Message.Contains("动画片段加载失败") &&
-                                                p.Message.Contains("null.anim")), Is.True, Describe(Runner.Problems));
-            Assert.That(created[0].ReleaseCalls, Is.Empty, "A null asset is not accepted, so no Release(address) is issued.");
-            Assert.That(released.Count, Is.EqualTo(1));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "A wrong-type asset disables only that node; the empty timeline starts.");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
+            AssertNodeError(Runner, "anim", 0, 0, "动画片段加载失败", wrongTypePath);
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "A wrong-type load is not accepted.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("after null-clip failure");
+            AssertAnimatorOriginal("after wrong-type load failure");
+
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
+            AssertAnimatorOriginal("after the disabled-only timeline completed");
         }
 
         [Test]
-        public void Stop_DuringPreparing_ReleasesOwnedLoaderOnce_IgnoresLateSuccessAndFailure()
+        public void Stop_DuringPreparing_ReleasesOwnedLoaderOnce_IgnoresLateCallbacks()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var probe = new KernelProbeNode { id = "probe", tag = "p", start = 0f, length = 1f, asyncPrepare = true, log = false };
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
+            AddTrack(probe);
             var created = UseOwnedLoaderFactory(out var released);
             var states = new List<ActRunnerState>();
             Runner.StateChanged += r => states.Add(r.State);
@@ -358,8 +396,16 @@ namespace PowerCellStudio.Tests
             Runner.Completed += _ => completed++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
+                "The async probe keeps the session preparing after the clip loaded synchronously.");
+            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing }));
+            Assert.That(created.Count, Is.EqualTo(1));
             var firstLoader = created[0];
+            Assert.That(firstLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "The accepted clip is held by the owned loader during Preparing.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            var firstRuntime = probe.LastRuntime;
+            Assert.That(firstRuntime, Is.Not.Null);
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
@@ -368,182 +414,195 @@ namespace PowerCellStudio.Tests
             Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Idle }));
             Assert.That(released.Count, Is.EqualTo(1), "Stopping while preparing returns the owned loader exactly once.");
             Assert.That(released[0], Is.SameAs(firstLoader));
+            Assert.That(firstLoader.spawned, Is.False, "The owned loader was despawned back to the pool.");
             Assert.That(Runner.AssetLoader, Is.Null);
-            Assert.That(firstLoader.ReleaseCalls, Is.Empty,
-                "Pending loads are cancelled by disposal; no Release(address) is issued for an unaccepted clip.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
+                "Stopping the session releases the clip accepted before the probe became pending.");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
 
-            // Late success for the cancelled session: ignored completely.
-            firstLoader.Loads[0].Complete(clip);
+            // Late completion for the cancelled session: ignored completely.
+            firstRuntime.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(Runner.Problems, Is.Empty, "Late success must not mutate the stopped session's problems.");
+            Assert.That(Runner.Problems, Is.Empty, "Late completion must not mutate the stopped session's problems.");
             Assert.That(started + failed + completed, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("late success after Stop");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
             Assert.That(released.Count, Is.EqualTo(1));
-            Assert.That(firstLoader.ReleaseCalls, Is.Empty);
+            AssertAnimatorOriginal("late completion after Stop");
 
-            // Late failure for another cancelled session: also ignored, no Error.
+            // A fresh Play after the cancellation works normally with its own owned loader and probe runtime.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(2));
             var secondLoader = created[1];
-            Runner.Stop();
-            Assert.That(released.Count, Is.EqualTo(2));
-            Assert.That(released[1], Is.SameAs(secondLoader));
-            secondLoader.Loads[0].Fail();
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Runner.Problems, Is.Empty, "Late failure must not mutate the stopped session's problems.");
-            Assert.That(Runner.LastError, Is.Null);
-            Assert.That(failed, Is.Zero);
-            Assert.That(released.Count, Is.EqualTo(2));
-
-            // A fresh Play after the cancellations works normally with its own loader.
-            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            var thirdLoader = created[2];
-            Assert.That(thirdLoader, Is.Not.SameAs(firstLoader));
-            Assert.That(thirdLoader.Loads.Count, Is.EqualTo(1), "Old callbacks never attach to the new session's loader.");
-            thirdLoader.Loads[0].Complete(clip);
+            Assert.That(secondLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            var secondRuntime = probe.LastRuntime;
+            Assert.That(secondRuntime, Is.Not.SameAs(firstRuntime), "A fresh session creates a fresh probe runtime.");
+            secondRuntime.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
             Runner.Tick(0.25f);
-            AssertX(2.5f, "fresh session after cancellations");
-            AssertAnimatorTakenOver("fresh session after cancellations");
+            AssertX(2.5f, "fresh session after cancellation");
+            AssertAnimatorTakenOver("fresh session after cancellation");
             Runner.Stop();
-            Assert.That(released.Count, Is.EqualTo(3));
-            Assert.That(thirdLoader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }), "The fresh session's accepted clip is released once.");
-            Assert.That(firstLoader.ReleaseCalls.Concat(secondLoader.ReleaseCalls), Is.Empty);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(released.Count, Is.EqualTo(2));
+            Assert.That(released[1], Is.SameAs(secondLoader));
+            Assert.That(secondLoader.spawned, Is.False);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2), "The fresh session's accepted clip is released once.");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            AssertAnimatorOriginal("after fresh session Stop");
         }
 
         [Test]
         public void Replay_WhilePreparing_IgnoresOldSessionCallbacks_NewSessionPlaysItsOwnClip()
         {
-            var clipOld = AnimationTestClips.LinearPositionX(1f, 10f, "oldClip");
-            var clipNew = AnimationTestClips.LinearPositionX(1f, 20f, "newClip");
-            AddTrack(Animation("anim", "shared.anim", 0f, 1f));
-            var created = UseOwnedLoaderFactory(out var released);
+            var oldPath = CreateTempClipPath("old.anim", 1f, 10f, clipName: "oldClip");
+            var newPath = CreateTempClipPath("new.anim", 1f, 20f, clipName: "newClip");
+            var probe = new KernelProbeNode { id = "probe", tag = "p", start = 0f, length = 1f, asyncPrepare = true, log = false };
+            var node = Animation("anim", oldPath, 0f, 1f);
+            AddTrack(node);
+            AddTrack(probe);
+            var started = 0;
+            Runner.Started += _ => started++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            var oldLoader = created[0];
-
-            Assert.That(Runner.Play(Asset), Is.True, "Re-Play while preparing cleans the old pending session and starts a new one.");
-            Assert.That(released.Count, Is.EqualTo(1), "Old owned loader is returned once before the new session borrows another.");
-            Assert.That(released[0], Is.SameAs(oldLoader));
-            Assert.That(created.Count, Is.EqualTo(2));
-            var newLoader = created[1];
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(Runner.AssetLoader, Is.SameAs(newLoader));
-
-            // Old session's late success must not complete the new session or touch its state.
-            oldLoader.Loads[0].Complete(clipOld);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
-                "Old session's late completion must not start the new session.");
+                "Session 1 is held by the async probe after the old clip loaded synchronously.");
+            var oldRuntime = probe.LastRuntime;
+            Assert.That(oldRuntime, Is.Not.Null);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { oldPath }));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            Assert.That(started, Is.Zero);
+
+            // Re-Play while still Preparing: the old session is torn down (its accepted clip released once), and the
+            // new session compiles the node's new clip path and loads it synchronously while waiting on the new probe.
+            node.clip.assetPath = newPath;
+            Assert.That(Runner.Play(Asset), Is.True, "Re-Play while preparing cleans the old pending session and starts a new one.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
+                "The old session's accepted clip is released once before the new session prepares.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { newPath }),
+                "Only the new session's clip is held; the old address was released.");
+            Assert.That(started, Is.Zero);
+            var newRuntime = probe.LastRuntime;
+            Assert.That(newRuntime, Is.Not.SameAs(oldRuntime));
             Assert.That(Runner.CurrentTime, Is.Zero);
             Assert.That(Runner.Problems, Is.Empty);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("old late success must not touch the Animator");
-            Assert.That(oldLoader.ReleaseCalls, Is.Empty, "The old cancelled request's clip is not released through the new session's loader.");
-            Assert.That(released.Count, Is.EqualTo(1));
+            AssertAnimatorOriginal("old session's late probe completion must not touch the Animator");
 
-            // New session completes with its own clip (different curve end 20) -> samples clipNew.
-            newLoader.Loads[0].Complete(clipNew);
+            // Old session's late completion must not complete the new session or touch its state.
+            oldRuntime.CompletePrepare(true);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
+                "Old session's late completion must not start the new session.");
+            Assert.That(Runner.CurrentTime, Is.Zero);
+            Assert.That(started, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { newPath }));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+
+            // New session completes with its own clip (different curve end 20) -> samples the new clip.
+            newRuntime.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
-            Runner.Tick(0.5f); // L=1, D=1 -> source 0.5 -> clipNew x = 20*0.5 = 10 (clipOld would be 5)
-            AssertX(10f, "new session must play clipNew (endValue 20), not the old clip (endValue 10)");
+            Assert.That(started, Is.EqualTo(1));
+            Runner.Tick(0.5f); // L=1, D=1 -> source 0.5 -> new clip x = 20*0.5 = 10 (old would be 5)
+            AssertX(10f, "new session must play the new clip (endValue 20), not the old clip (endValue 10)");
             AssertAnimatorTakenOver("new session active");
-            Assert.That(oldLoader.ReleaseCalls, Is.Empty);
-            Assert.That(newLoader.ReleaseCalls, Is.Empty, "No release before session end.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
             Runner.Stop();
-            Assert.That(newLoader.ReleaseCalls, Is.EqualTo(new[] { "shared.anim" }));
-            Assert.That(released.Count, Is.EqualTo(2));
-            Assert.That(released[1], Is.SameAs(newLoader));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             AssertAnimatorOriginal("after new session Stop");
         }
 
         [Test]
         public void InjectedLoader_IsBorrowedNeverReturned_NodeReleasesAcceptedAddressOnStop_ReplayReusesIt()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
-            var ownedCreated = 0;
-            var ownedReleased = 0;
-            Runner.SetLoaderFactory(() =>
-            {
-                ownedCreated++;
-                return new RecordingAssetLoader();
-            }, _ => ownedReleased++);
-            Assert.That(Runner.AssetLoader, Is.SameAs(Loader), "Base SetUp injects the fake loader.");
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
+            Assert.That(Loader.spawned, Is.True, "Base SetUp injects a spawned pooled EditorFallbackLoader.");
+            Assert.That(Runner.AssetLoader, Is.SameAs(Loader), "Base SetUp injects that loader.");
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "EditorFallbackLoader completes synchronously.");
             Assert.That(Runner.AssetLoader, Is.SameAs(Loader), "The injected loader is borrowed for the session.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
-            Loader.Loads[0].Complete(clip);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
             Runner.Tick(0.5f);
             AssertX(5f, "t=0.5");
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(ownedCreated, Is.Zero, "An injected loader takes precedence over the owned factory.");
-            Assert.That(ownedReleased, Is.Zero);
-            Assert.That(Loader.DeinitCalls, Is.Zero, "Runner must not Deinit a borrowed loader.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
+                "The node releases its accepted address through IAssetLoader.Release exactly once on Stop.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty,
+                "The accepted address was removed from the borrowed loader.");
+            Assert.That(Loader.spawned, Is.True, "Runner must not despawn/Deinit a borrowed injected loader.");
             Assert.That(Runner.AssetLoader, Is.SameAs(Loader));
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }),
-                "The node releases its accepted address through IAssetLoader.Release exactly once.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { "clip.anim" }));
             Runner.Stop();
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "Repeated Stop never releases the accepted address twice.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Repeated Stop never releases the accepted address twice.");
 
-            // Replay reuses the same injected loader: a new LoadAsync request is issued and released once on Stop.
+            // Replay reuses the same injected loader: a new load is issued and released once on Stop.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2));
-            Loader.Loads[1].Complete(clip);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Replay loads again through the same injected loader.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
             Runner.Tick(0.25f);
             AssertX(2.5f, "replay t=0.25");
             Runner.Stop();
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim", "clip.anim" }));
-            Assert.That(Loader.ReleaseSuccesses.Count, Is.EqualTo(2));
-            Assert.That(ownedCreated, Is.Zero);
-            Assert.That(ownedReleased, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(Loader.spawned, Is.True);
             AssertAnimatorOriginal("after replay Stop");
         }
 
         [Test]
         public void Replay_AfterNaturalCompletion_ReloadsClip_AndReleasesOncePerSession()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
-            var created = UseOwnedLoaderFactory(out var released, autoComplete: true, defaultClip: clip);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
+            var created = UseOwnedLoaderFactory(out var released);
             var completed = 0;
             Runner.Completed += _ => completed++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "A synchronous fake load settles inside Play.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "EditorFallbackLoader settles the load synchronously inside Play.");
             Assert.That(created.Count, Is.EqualTo(1));
             var first = created[0];
-            Assert.That(first.Loads.Count, Is.EqualTo(1));
-            Assert.That(first.Loads[0].Completed, Is.True);
+            Assert.That(Runner.AssetLoader, Is.SameAs(first));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(first.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
 
             Runner.Tick(1f);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(completed, Is.EqualTo(1));
             Assert.That(released.Count, Is.EqualTo(1));
             Assert.That(released[0], Is.SameAs(first));
-            Assert.That(first.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }));
-            Assert.That(first.ReleaseSuccesses, Is.EqualTo(new[] { "clip.anim" }));
+            Assert.That(first.spawned, Is.False);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             AssertAnimatorOriginal("after natural completion");
 
-            // Replay after natural completion: fresh loader, fresh load, samples at 0 again, restores again.
+            // Replay after natural completion: fresh owned loader, fresh load, samples at 0 again, restores again.
+            var graphsBeforeReplay = ActAnimationNode.DiagnosticGraphsCreated;
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(created.Count, Is.EqualTo(2));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(created.Count, Is.EqualTo(2), "Replay borrows a fresh owned loader.");
             var second = created[1];
-            Assert.That(second, Is.Not.SameAs(first));
-            Assert.That(second.Loads.Count, Is.EqualTo(1), "Replay asks the (new) loader again: clips are per-session state.");
+            Assert.That(Runner.AssetLoader, Is.SameAs(second));
+            Assert.That(second.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "Replay asks the (new) loader again: clips are per-session state.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(graphsBeforeReplay),
+                "Entering is driven by the first Tick, not by Play.");
             Runner.Tick(0.25f);
             AssertX(2.5f, "replay t=0.25");
             AssertAnimatorTakenOver("replay active");
@@ -553,7 +612,8 @@ namespace PowerCellStudio.Tests
             Assert.That(completed, Is.EqualTo(2));
             Assert.That(released.Count, Is.EqualTo(2));
             Assert.That(released[1], Is.SameAs(second));
-            Assert.That(second.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }));
+            Assert.That(second.spawned, Is.False);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
             AssertAnimatorOriginal("after replay completion");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
         }
@@ -561,17 +621,18 @@ namespace PowerCellStudio.Tests
         [Test]
         public void TwoSequentialNodes_SharingOneClipAddress_LoadOnceAndReleaseOncePerSession()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            AddTrack(Animation("a", "shared.anim", 0f, 0.5f));
-            AddTrack(Animation("b", "shared.anim", 0.5f, 0.5f));
+            var sharedPath = CreateTempClipPath("shared.anim", 1f, 10f);
+            AddTrack(Animation("a", sharedPath, 0f, 0.5f));
+            AddTrack(Animation("b", sharedPath, 0.5f, 0.5f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { "shared.anim" }),
-                "A shared address is loaded once per session (one in-flight request for both nodes).");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
-            Loader.Loads[0].Complete(clip);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "Both nodes become ready from the single shared load.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "Both shared-address nodes become ready from the single synchronous load.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1),
+                "A shared address is loaded once per session (one entry for both nodes).");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }),
+                "The shared address appears once in the loader's loaded keys.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
 
             Runner.Tick(0.25f); // A: local 0.25, rate=2 -> source 0.5 -> x 5
             AssertX(5f, "A t=0.25");
@@ -588,26 +649,29 @@ namespace PowerCellStudio.Tests
             Runner.Tick(0.05f); // t=1.0 -> B u=1 settles then exits; end, restored
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             AssertAnimatorOriginal("after shared-clip session");
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "shared.anim" }),
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
                 "A shared address is released exactly once per session, not once per node.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { "shared.anim" }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
 
             // Replay loads once again and releases once again.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2));
-            Loader.Loads[1].Complete(clip);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }));
             Runner.Tick(0.1f);
             Runner.Stop();
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "shared.anim", "shared.anim" }));
-            Assert.That(Loader.ReleaseSuccesses.Count, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             AssertAnimatorOriginal("after replay Stop");
         }
 
         [Test]
         public void Dispose_WhilePreparing_ReleasesOwnedLoaderOnce_AndIgnoresLateCallbacks()
         {
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var probe = new KernelProbeNode { id = "probe", tag = "p", start = 0f, length = 1f, asyncPrepare = true, log = false };
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
+            AddTrack(probe);
             var created = UseOwnedLoaderFactory(out var released);
             var started = 0;
             var failed = 0;
@@ -616,53 +680,110 @@ namespace PowerCellStudio.Tests
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(1));
             var loader = created[0];
+            Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "The synchronously accepted clip is held while the probe keeps the session preparing.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            var runtime = probe.LastRuntime;
+            Assert.That(runtime, Is.Not.Null);
 
             Runner.Dispose();
             Runner.Dispose();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(released.Count, Is.EqualTo(1), "Dispose during Preparing returns the owned loader once.");
             Assert.That(released[0], Is.SameAs(loader));
+            Assert.That(loader.spawned, Is.False, "The owned loader was despawned back to the pool.");
             Assert.That(Runner.AssetLoader, Is.Null);
-            Assert.That(loader.ReleaseCalls, Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
+                "Dispose releases the clip that was accepted before the probe became pending.");
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
 
-            loader.Loads[0].Complete(AnimationTestClips.LinearPositionX(1f, 10f));
+            runtime.CompletePrepare(true);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(Runner.Problems, Is.Empty);
             Assert.That(started + failed, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            AssertAnimatorOriginal("after dispose while preparing + late success");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            AssertAnimatorOriginal("after dispose while preparing + late probe completion");
             Assert.That(released.Count, Is.EqualTo(1));
         }
 
         [Test]
-        public void Failure_InSessionWithThreeNodes_OnlyFirstFailureDecidesError_OtherClipsNotReleased()
+        public void Failure_InSessionWithThreeNodes_DisablesOnlyFailingNode_ReadyClipsStillPlay_AndReleaseAtEnd()
         {
-            var clipC = AnimationTestClips.LinearPositionX(1f, 30f, "clipC");
-            AddTrack(Animation("a", "a.anim", 0f, 0.3f));
-            AddTrack(Animation("b", "b.anim", 0.3f, 0.3f));
-            AddTrack(Animation("c", "c.anim", 0.6f, 0.3f));
+            var pathA = CreateTempClipPath("a.anim", 1f, 10f, clipName: "clipA");
+            var missingB = MissingClipPath("b.anim");
+            var pathC = CreateTempClipPath("c.anim", 1f, 30f, clipName: "clipC");
+            AddTrack(Animation("a", pathA, 0f, 0.3f));
+            AddTrack(Animation("b", missingB, 0.3f, 0.3f));
+            AddTrack(Animation("c", pathC, 0.6f, 0.3f));
             var created = UseOwnedLoaderFactory(out var released);
+            var failed = 0;
+            var started = 0;
+            var completed = 0;
+            Runner.Failed += _ => failed++;
+            Runner.Started += _ => started++;
+            Runner.Completed += _ => completed++;
+
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            var loader = created[0];
-            Assert.That(loader.Loads.Count, Is.EqualTo(3));
-            loader.Loads[0].Complete(ClipA);
-            loader.Loads[2].Complete(clipC);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing), "A and C ready, B still pending.");
-            loader.Loads[1].Fail();
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "只有 B 失败 → 只禁用 B；A 与 C 同步就绪 → 正常进入 Playing。");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(completed, Is.Zero);
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
             var errors = Runner.Problems.Where(p => p.IsError).ToList();
-            Assert.That(errors.Count, Is.EqualTo(1), "Only the failing node reports the blocking error: " + Describe(Runner.Problems));
+            Assert.That(errors.Count, Is.EqualTo(1),
+                "Only the failing node reports the node-local error: " + Describe(Runner.Problems));
             Assert.That(errors[0].NodeId, Is.EqualTo("b"));
             Assert.That(errors[0].TrackIndex, Is.EqualTo(1));
             Assert.That(errors[0].NodeIndex, Is.Zero);
-            Assert.That(errors[0].Message, Does.Contain("b.anim").And.Contain("动画片段加载失败"));
-            Assert.That(loader.ReleaseCalls, Is.EquivalentTo(new[] { "a.anim", "c.anim" }),
-                "Both accepted sibling clips are released once; the failed address is not released.");
-            Assert.That(loader.ReleaseSuccesses, Is.EquivalentTo(new[] { "a.anim", "c.anim" }));
-            Assert.That(released.Count, Is.EqualTo(1));
+            Assert.That(errors[0].Scope, Is.EqualTo(ActProblemScope.Node));
+            Assert.That(errors[0].BlocksPlayback, Is.False);
+            Assert.That(errors[0].Message, Does.Contain(missingB).And.Contain("动画片段加载失败"));
+            Assert.That(created.Count, Is.EqualTo(1));
+            var loader = created[0];
+            Assert.That(loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { pathA, pathC }),
+                "Only the accepted A and C clips are held; the missing B address was never loaded.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero,
+                "The session is still alive: accepted clips are held until it ends.");
+            Assert.That(released.Count, Is.Zero, "The owned loader is still borrowed.");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             AssertAnimatorOriginal("after one of three loads failed");
+
+            // A and C still really play (B's interval is skipped); the timeline ends at 0.9s.
+            Runner.Tick(0.15f); // t=0.15: A active (local 0.15, rate 1/0.3 -> source 0.5 -> x=5)
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1), "A entered and created its graph.");
+            AssertX(5f, "A at t=0.15 (rate 1/0.3, source 0.5)");
+            Runner.Tick(0.15f); // t=0.3: A exits; B's boundary is skipped
+            AssertX(0f, "A restored at t=0.3; B (disabled) must not take over the Animator");
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1), "B never created a graph.");
+            Runner.Tick(0.3f); // t=0.6: C enters at local 0 -> x=0
+            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
+            AssertX(0f, "C enters at t=0.6");
+            Runner.Tick(0.15f); // t=0.75: C local 0.15 -> source 0.5 -> x=15 (clipC end 30)
+            AssertX(15f, "C at t=0.75");
+            Runner.Tick(0.15f); // t=0.9: C exits, natural completion
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            AssertAnimatorOriginal("after the two ready clips completed");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2),
+                "Both accepted sibling clips are released once at end; the failed address is not released.");
+            Assert.That(released.Count, Is.EqualTo(1));
+            Assert.That(released[0], Is.SameAs(loader));
+            Assert.That(loader.spawned, Is.False);
+            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+
+            Runner.Stop();
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(released.Count, Is.EqualTo(1), "Repeated cleanup never returns the owned loader twice.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(Runner.Problems, Is.Empty);
         }
     }
 }

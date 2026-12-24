@@ -165,7 +165,6 @@ namespace PowerCellStudio.Tests
             Track(counterA);
             Track(counterB);
 
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9801 });
             var keyedCalls = 0;
             var raisedCalls = 0;
             var lastPhase = ActEventPhase.Enter;
@@ -335,7 +334,6 @@ namespace PowerCellStudio.Tests
         {
             BuildFullActiveCounting(1000);
             Assert.That(_asset.Duration, Is.EqualTo(1000f));
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9802 });
 
             Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));
 
@@ -527,7 +525,6 @@ namespace PowerCellStudio.Tests
             var runnerGo = new GameObject("Act04_Sparse_" + name);
             var runner = runnerGo.AddComponent<ActRunner>();
             runner.AutoUpdate = false;
-            runner.SetAssetLoader(new ControlledAssetLoader { index = 9810 });
             CountingProbeRuntime.ResetTotals();
             try
             {
@@ -688,7 +685,6 @@ namespace PowerCellStudio.Tests
             var go = new GameObject("Act04_SparseGap");
             var runner = go.AddComponent<ActRunner>();
             runner.AutoUpdate = false;
-            runner.SetAssetLoader(new ControlledAssetLoader { index = 9820 });
             CountingProbeRuntime.ResetTotals();
             try
             {

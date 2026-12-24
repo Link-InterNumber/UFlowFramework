@@ -70,8 +70,9 @@ namespace PowerCellStudio.Tests.PlayMode
 
     /// <summary>
     /// 09 受力节点 PlayMode 测试基类：创建临时目标（ActRunner + Rigidbody / Rigidbody2D，逐对象关闭重力与阻尼，
-    /// 不修改项目 Physics / Physics2D 设置）、内存 ActAsset、注入的假加载器；UnityTearDown 销毁全部对象并等待两帧；
-    /// 提供真实实测数据的证据文件追加写入（`.scratch/act-editor-rebuild/evidence/`）。
+    /// 不修改项目 Physics / Physics2D 设置）、内存 ActAsset、经 <see cref="AssetUtils.SpawnLoader"/> 创建并注入的真实
+    /// UFlow 加载器（Editor PlayMode 下为同步的 EditorFallbackLoader）；UnityTearDown 销毁全部对象、把测试持有的加载器
+    /// 归还给 AssetUtils 池并等待两帧；提供真实实测数据的证据文件追加写入（`.scratch/act-editor-rebuild/evidence/`）。
     /// </summary>
     public abstract class PlayModePhysicsTestBase
     {
@@ -81,7 +82,7 @@ namespace PowerCellStudio.Tests.PlayMode
 
         protected readonly List<GameObject> Targets = new List<GameObject>();
         protected readonly List<ActAsset> Assets = new List<ActAsset>();
-        protected PlayModeFakeAssetLoader Loader { get; private set; }
+        protected IAssetLoader Loader { get; private set; }
 
         /// <summary>本测试类写出的实测数据文件名（位于 `.scratch/act-editor-rebuild/evidence/`）。</summary>
         protected abstract string EvidenceFileName { get; }
@@ -99,46 +100,59 @@ namespace PowerCellStudio.Tests.PlayMode
             Time.timeScale = 1f;
             ActRigidbodyForceNode.ResetDiagnostics();
             ActRigidbody2DForceNode.ResetDiagnostics();
-            Loader = new PlayModeFakeAssetLoader { index = 9909 };
+            Loader = AssetUtils.SpawnLoader("PlayModePhysicsTestBase");
             yield return null;
         }
 
         [UnityTearDown]
         public IEnumerator BaseTearDown()
         {
-            for (var i = 0; i < Targets.Count; i++)
+            try
             {
-                var target = Targets[i];
-                if (target == null)
+                for (var i = 0; i < Targets.Count; i++)
                 {
-                    continue;
+                    var target = Targets[i];
+                    if (target == null)
+                    {
+                        continue;
+                    }
+
+                    var runner = target.GetComponent<ActRunner>();
+                    if (runner != null)
+                    {
+                        runner.Dispose();
+                    }
+
+                    UnityEngine.Object.Destroy(target);
                 }
 
-                var runner = target.GetComponent<ActRunner>();
-                if (runner != null)
+                Targets.Clear();
+                for (var i = 0; i < Assets.Count; i++)
                 {
-                    runner.Dispose();
+                    if (Assets[i] != null)
+                    {
+                        UnityEngine.Object.Destroy(Assets[i]);
+                    }
                 }
 
-                UnityEngine.Object.Destroy(target);
+                Assets.Clear();
+            }
+            finally
+            {
+                // Runner 只借用注入的加载器、不负责归还；目标都 Dispose 之后由测试基类把加载器归还给 AssetUtils 池，
+                // 保证即使测试中途失败（仍有活动 Runner）也不会泄漏一次 Spawn。
+                if (Loader != null)
+                {
+                    AssetUtils.DeSpawnLoader(Loader);
+                    Loader = null;
+                }
             }
 
-            Targets.Clear();
-            for (var i = 0; i < Assets.Count; i++)
-            {
-                if (Assets[i] != null)
-                {
-                    UnityEngine.Object.Destroy(Assets[i]);
-                }
-            }
-
-            Assets.Clear();
             yield return null;
             yield return null;
             Time.timeScale = 1f;
             ActRigidbodyForceNode.ResetDiagnostics();
             ActRigidbody2DForceNode.ResetDiagnostics();
-            Loader = null;
         }
 
         // ---------------------------------------------------------------- 构造辅助

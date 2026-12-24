@@ -115,9 +115,8 @@ namespace PowerCellStudio.Tests
         [Test]
         public void ZeroAllocation_AnimationPath_EnterSteadyTicksSeekLoopAndStop()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1.5f, loop: true)); // rate = 1/1.5
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 1.5f, loop: true)); // rate = 1/1.5
 
             // Warm-up: two full lifecycles including loop rewind, Seek rebuilds and Stop settlement.
             for (var round = 0; round < 2; round++)
@@ -171,6 +170,11 @@ namespace PowerCellStudio.Tests
             Assert.That(graphsDestroyed, Is.EqualTo(graphsCreated), "Every graph created during the measured window was destroyed.");
             Assert.That(evaluates, Is.GreaterThan(0));
             Assert.That(endX, Is.EqualTo(0f).Within(1e-3f), "After the final Stop the original controller owns the animated property again.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(3),
+                "Warm-up (2 sessions) + measured session each loaded the real clip once.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(3),
+                "Every session (warm-up x2 + measured) released its accepted clip exactly once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "The measured Stop released the accepted clip from the loader.");
 
             var report = new StringBuilder(EnvironmentBlock("Act 07 animation-node steady-path zero-allocation benchmark (real ActAnimationNode + Animator + Manual PlayableGraph, EditMode)"));
             report.AppendLine("Threshold: GC allocated bytes delta over the measured window == 0 B");
@@ -191,29 +195,25 @@ namespace PowerCellStudio.Tests
 
         // ---------------------------------------------------------------- 1000 活跃（真实 PlayableGraph）
 
-        private ActAsset BuildPerfAsset()
+        private ActAsset BuildPerfAsset(string clipPath)
         {
             var asset = ActAsset.CreateNew();
             asset.tracks.Clear();
             var track = ActTrack.CreateDefault(1);
-            track.nodes.Add(Animation("anim", "clip.anim", 0f, PerfDuration));
+            track.nodes.Add(Animation("anim", clipPath, 0f, PerfDuration));
             asset.tracks.Add(track);
             return asset;
-        }
-
-        private static AnimationClip CreatePerfClip()
-        {
-            return AnimationTestClips.LinearPositionX(1f, 10f, "Act07_PerfClip");
         }
 
         [Test]
         public void Perf_1000ActiveAnimationNodes_RealPlayableGraphs_EngineBoundCost_AndActOverhead_Reported()
         {
-            var clip = CreatePerfClip();
-            var perfAsset = BuildPerfAsset();
+            var clipPath = CreateTempClipPath("perf.anim", 1f, 10f, clipName: "Act07_PerfClip");
+            var clip = LoadTempClip(clipPath);
+            var perfAsset = BuildPerfAsset(clipPath);
             var targets = new GameObject[ActiveTargets];
             var playbacks = new ActPlayback[ActiveTargets];
-            var loaders = new RecordingAssetLoader[ActiveTargets];
+            var loaders = new IAssetLoader[ActiveTargets];
             var rawTargets = new GameObject[ActiveTargets];
             var rawGraphs = new PlayableGraph[ActiveTargets];
             var rawPlayables = new AnimationClipPlayable[ActiveTargets];
@@ -230,7 +230,7 @@ namespace PowerCellStudio.Tests
                     animator.runtimeAnimatorController = null;
                     animator.applyRootMotion = false;
                     animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
-                    var loader = new RecordingAssetLoader { index = 12000 + i, AutoComplete = true, DefaultClip = clip };
+                    var loader = AssetUtils.SpawnLoader();
                     loaders[i] = loader;
                     playbacks[i] = ActPlayback.Compile(perfAsset, go, null, loader);
                     Assert.That(playbacks[i].HasErrors, Is.False, "Target " + i + ": " + Describe(playbacks[i].Problems));
@@ -457,7 +457,7 @@ namespace PowerCellStudio.Tests
                 report.AppendLine();
                 report.AppendLine("Construction: 1 ActAsset with 1 ActAnimationNode (start=0, length=1000s, loop=false, speedMultiplier=1, clip D=1s linear localPosition.x 0->10)");
                 report.AppendLine("  Act path: 1000 target GameObjects each with its own Animator (applyRootMotion=false, cullingMode=AlwaysAnimate, controller null) and its own ActPlayback session");
-                report.AppendLine("            (same-target animation intervals may not overlap, so 1000 active nodes = 1000 targets); injected fake loader completes synchronously with the clip (0 load cost in measurement).");
+                report.AppendLine("            (same-target animation intervals may not overlap, so 1000 active nodes = 1000 targets); each session borrows a pooled EditorFallbackLoader (AssetUtils.SpawnLoader) that loads the real temp clip asset synchronously in Prepare (load cost excluded from the measured steady window).");
                 report.AppendLine("  Raw baseline: another 1000 target GameObjects each with Animator + Manual PlayableGraph + AnimationClipPlayable, driven directly by SetTime(source)+Evaluate(0); no Act code.");
                 report.AppendLine("Warm-up: " + PerfWarmupFrames + " frames both paths; Pass 1 = " + PerfMeasuredFrames + " frames Act then " + PerfMeasuredFrames + " frames raw; Pass 2 = " + altBlocks + " alternating blocks x " + altFramesPerBlock + " frames each.");
                 report.AppendLine("dt=0.001s; expected source = t/1000; expected x = 10*source");
@@ -524,6 +524,11 @@ namespace PowerCellStudio.Tests
                         playbacks[i].Dispose();
                     }
 
+                    if (loaders[i] != null)
+                    {
+                        AssetUtils.DeSpawnLoader(loaders[i]);
+                    }
+
                     if (rawGraphs[i].IsValid())
                     {
                         rawGraphs[i].Destroy();
@@ -547,6 +552,10 @@ namespace PowerCellStudio.Tests
             }
 
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero, "All 1000 graphs must be destroyed after the session teardown.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(ActiveTargets),
+                "Each of the 1000 per-target sessions loaded the real clip once.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(ActiveTargets),
+                "Each of the 1000 per-target sessions released its accepted clip exactly once on Dispose.");
         }
 
         private static void AssertAnimatorState(Animator animator, string context)

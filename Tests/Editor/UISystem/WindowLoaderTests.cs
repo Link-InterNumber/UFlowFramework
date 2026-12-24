@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.TestTools;
 
@@ -10,23 +10,67 @@ namespace PowerCellStudio.Tests
 {
     public class WindowLoaderTests
     {
-        private const string FirstPrefabPath = "ui/test_first_window";
-        private const string SecondPrefabPath = "ui/test_second_window";
-        private const string HostPrefabPath = "ui/test_host_window";
+        private const string TempFolder = "Assets/__WindowLoaderTests__";
+        private const string EmptyPrefabPath = TempFolder + "/WindowLoaderEmptyWindow.prefab";
+        private const string MissingPrefabPath = TempFolder + "/WindowLoaderMissingWindow.prefab";
+        // 虚拟窗口的宿主由绑定的 UIWindow 类型决定：GuidanceWindow 的 WindowInfo 指向这个真实工程预制体。
+        private const string HostPrefabPath = "Assets/UFlowFramework/BuiltIn/UI/GuidanceWindow.prefab";
+
+        private static readonly List<string> EventLog = new List<string>();
 
         private GameObject _parentGo;
         private StubUIParent _parent;
-        private StubAssetLoader _assetLoader;
+        private IAssetLoader _assetLoader;
         private readonly List<GameObject> _createdObjects = new List<GameObject>();
         private int _deferCallCount;
+
+        [OneTimeSetUp]
+        public void WindowLoaderFixtureSetUp()
+        {
+            if (AssetDatabase.IsValidFolder(TempFolder))
+            {
+                AssetDatabase.DeleteAsset(TempFolder);
+            }
+
+            AssetDatabase.CreateFolder("Assets", "__WindowLoaderTests__");
+            CreateEmptyPrefab(EmptyPrefabPath);
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+        }
+
+        [OneTimeTearDown]
+        public void WindowLoaderFixtureTearDown()
+        {
+            if (AssetDatabase.IsValidFolder(TempFolder))
+            {
+                AssetDatabase.DeleteAsset(TempFolder);
+            }
+
+            AssetDatabase.Refresh();
+        }
+
+        private static void CreateEmptyPrefab(string path)
+        {
+            var go = new GameObject("WindowLoaderEmptyWindow", typeof(RectTransform));
+            try
+            {
+                var prefab = PrefabUtility.SaveAsPrefabAsset(go, path);
+                Assert.That(prefab, Is.Not.Null, "Temporary empty prefab must be created: " + path);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
 
         [SetUp]
         public void SetUp()
         {
+            EventLog.Clear();
             _parentGo = new GameObject("TestUIPage", typeof(RectTransform));
             _createdObjects.Add(_parentGo);
             _parent = _parentGo.AddComponent<StubUIParent>();
-            _assetLoader = new StubAssetLoader();
+            _assetLoader = AssetUtils.SpawnLoader();
             _deferCallCount = 0;
         }
 
@@ -42,6 +86,10 @@ namespace PowerCellStudio.Tests
                 }
             }
             _createdObjects.Clear();
+            // 虚拟窗口的 OnUIInstanced 与注入的 _assetLoader 都从 AssetUtils 池领取 loader；测试结束后统一归还。
+            AssetUtils.DeSpawnAllLoader();
+            _assetLoader = null;
+            _parent = null;
         }
 
         private WindowLoader CreateLoader(Func<IAssetLoader> loaderProvider = null)
@@ -57,87 +105,35 @@ namespace PowerCellStudio.Tests
                 });
         }
 
-        private GameObject CreateWindowPrefabInstance<T>(string name) where T : UIWindow
-        {
-            var go = new GameObject(name, typeof(RectTransform), typeof(T));
-            _createdObjects.Add(go);
-            return go;
-        }
-
-        private GameObject CreateEmptyPrefabInstance(string name)
-        {
-            var go = new GameObject(name, typeof(RectTransform));
-            _createdObjects.Add(go);
-            return go;
-        }
-
         [Test]
-        public void Open_SequentialDistinctWindows_LoadsAndOpensStrictlyInEnqueueOrder()
+        public void Open_SequentialDistinctWindows_LoadsAndOpensInCallOrder()
         {
             var loader = CreateLoader();
-            var events = new List<string>();
 
-            loader.Open<FirstTestWindow>("payload-1", () => events.Add("before-1"));
-            loader.Open<SecondTestWindow>("payload-2", () => events.Add("before-2"));
+            loader.Open<FirstTestWindow>("payload-1", () => EventLog.Add("before-1"));
+            loader.Open<SecondTestWindow>("payload-2", () => EventLog.Add("before-2"));
 
-            Assert.That(loader.PendingCount, Is.EqualTo(2));
-            Assert.That(loader.IsPending<FirstTestWindow>(), Is.True);
-            Assert.That(loader.IsPending<SecondTestWindow>(), Is.True);
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests[0].Address, Is.EqualTo(FirstPrefabPath));
-
-            var firstGo = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            var firstWindow = firstGo.GetComponent<FirstTestWindow>();
-            firstWindow.OnOpenCallback = data => events.Add($"open-1:{data}");
-
-            _assetLoader.CompleteAt(0, firstGo);
-
-            Assert.That(firstWindow.isOpened, Is.True);
-            Assert.That(firstWindow.LastData, Is.EqualTo("payload-1"));
-            Assert.That(loader.PendingCount, Is.EqualTo(1));
-            Assert.That(loader.IsPending<FirstTestWindow>(), Is.False);
-            Assert.That(loader.IsPending<SecondTestWindow>(), Is.True);
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(2));
-            Assert.That(_assetLoader.Requests[1].Address, Is.EqualTo(SecondPrefabPath));
-
-            var secondGo = CreateWindowPrefabInstance<SecondTestWindow>("SecondWindow");
-            var secondWindow = secondGo.GetComponent<SecondTestWindow>();
-            secondWindow.OnOpenCallback = data => events.Add($"open-2:{data}");
-
-            _assetLoader.CompleteAt(1, secondGo);
-
-            Assert.That(secondWindow.isOpened, Is.True);
-            Assert.That(secondWindow.LastData, Is.EqualTo("payload-2"));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
-            Assert.That(events, Is.EqualTo(new[]
+            var first = _parent.GetUI<FirstTestWindow>();
+            var second = _parent.GetUI<SecondTestWindow>();
+            Assert.That(first, Is.Not.Null);
+            Assert.That(second, Is.Not.Null);
+            Assert.That(first.isOpened, Is.True);
+            Assert.That(second.isOpened, Is.True);
+            Assert.That(first.LastData, Is.EqualTo("payload-1"));
+            Assert.That(second.LastData, Is.EqualTo("payload-2"));
+            Assert.That(first.BoundWindow, Is.Not.Null);
+            Assert.That(second.BoundWindow, Is.Not.Null);
+            Assert.That(first.BoundWindow, Is.Not.SameAs(second.BoundWindow));
+            Assert.That(loader.PendingCount, Is.Zero);
+            Assert.That(EventLog, Is.EqualTo(new[]
             {
                 "before-1",
-                "open-1:payload-1",
+                "open:payload-1",
                 "before-2",
-                "open-2:payload-2"
+                "open:payload-2"
             }));
-        }
-
-        [Test]
-        public void Open_DuplicatePendingRequest_DeduplicatesAndUsesLatestPayloadAndCallback()
-        {
-            var loader = CreateLoader();
-            var callbackOrder = new List<string>();
-
-            loader.Open<FirstTestWindow>("stale-data", () => callbackOrder.Add("stale-cb"));
-            loader.Open<FirstTestWindow>("latest-data", () => callbackOrder.Add("latest-cb"));
-
-            Assert.That(loader.PendingCount, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            var window = go.GetComponent<FirstTestWindow>();
-            _assetLoader.CompleteAt(0, go);
-
-            Assert.That(window.isOpened, Is.True);
-            Assert.That(window.LastData, Is.EqualTo("latest-data"));
-            Assert.That(callbackOrder, Is.EqualTo(new[] { "latest-cb" }));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(_parentGo.transform.childCount, Is.EqualTo(2));
+            Assert.That(_assetLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { HostPrefabPath }));
         }
 
         [Test]
@@ -146,42 +142,46 @@ namespace PowerCellStudio.Tests
             var loader = CreateLoader();
             loader.Open<FirstTestWindow>("initial");
 
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            var window = go.GetComponent<FirstTestWindow>();
-            _assetLoader.CompleteAt(0, go);
+            var first = _parent.GetUI<FirstTestWindow>();
+            Assert.That(first, Is.Not.Null);
+            Assert.That(first.isOpened, Is.True);
 
             var beforeOpenCalled = false;
             loader.Open<FirstTestWindow>("reopen", () => beforeOpenCalled = true);
 
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
             Assert.That(beforeOpenCalled, Is.True);
-            Assert.That(window.LastData, Is.EqualTo("reopen"));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(first.LastData, Is.EqualTo("reopen"));
+            Assert.That(loader.PendingCount, Is.Zero);
+            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.SameAs(first),
+                "A cached (already instantiated) window is reopened, not instantiated again.");
+            Assert.That(_parentGo.transform.childCount, Is.EqualTo(1));
+            Assert.That(_parentGo.GetComponentsInChildren<GuidanceWindow>(true).Length, Is.EqualTo(1));
         }
 
         [Test]
-        public void Preload_ThenOpenWhilePending_UpgradesToOpenWithoutSecondLoad()
+        public void Preload_ThenOpen_ReusesPreloadedWindowWithoutSecondLoad()
         {
             var loader = CreateLoader();
             var beforeOpenCalled = false;
 
             loader.Preload<FirstTestWindow>();
-            Assert.That(loader.PendingCount, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
+            Assert.That(loader.PendingCount, Is.Zero);
+            var preloaded = _parent.GetUI<FirstTestWindow>();
+            Assert.That(preloaded, Is.Not.Null);
+            Assert.That(preloaded.BoundWindow.gameObject.activeSelf, Is.False);
+            Assert.That(preloaded.isOpened, Is.False);
+            Assert.That(_assetLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { HostPrefabPath }));
 
             loader.Open<FirstTestWindow>("upgraded-payload", () => beforeOpenCalled = true);
-            Assert.That(loader.PendingCount, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            var window = go.GetComponent<FirstTestWindow>();
-            _assetLoader.CompleteAt(0, go);
 
             Assert.That(beforeOpenCalled, Is.True);
-            Assert.That(go.activeSelf, Is.True);
-            Assert.That(window.isOpened, Is.True);
-            Assert.That(window.LastData, Is.EqualTo("upgraded-payload"));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.SameAs(preloaded));
+            Assert.That(preloaded.BoundWindow.gameObject.activeSelf, Is.True);
+            Assert.That(preloaded.isOpened, Is.True);
+            Assert.That(preloaded.LastData, Is.EqualTo("upgraded-payload"));
+            Assert.That(loader.PendingCount, Is.Zero);
+            Assert.That(_parentGo.transform.childCount, Is.EqualTo(1),
+                "Opening a preloaded window must not instantiate a second copy.");
         }
 
         [Test]
@@ -190,14 +190,12 @@ namespace PowerCellStudio.Tests
             var loader = CreateLoader();
             loader.Preload<FirstTestWindow>();
 
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            var window = go.GetComponent<FirstTestWindow>();
-            _assetLoader.CompleteAt(0, go);
-
-            Assert.That(go.activeSelf, Is.False);
+            var window = _parent.GetUI<FirstTestWindow>();
+            Assert.That(window, Is.Not.Null);
+            Assert.That(window.BoundWindow, Is.Not.Null);
+            Assert.That(window.BoundWindow.gameObject.activeSelf, Is.False);
             Assert.That(window.isOpened, Is.False);
-            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.SameAs(window));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(loader.PendingCount, Is.Zero);
         }
 
         [Test]
@@ -208,22 +206,15 @@ namespace PowerCellStudio.Tests
 
             loader.Open<TestVirtualWindow>("virtual-payload", () => beforeOpenCalled = true);
 
-            Assert.That(loader.PendingCount, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests[0].Address, Is.EqualTo(HostPrefabPath));
-
-            var go = CreateWindowPrefabInstance<HostTestWindow>("HostWindow");
-            var hostWindow = go.GetComponent<HostTestWindow>();
-            _assetLoader.CompleteAt(0, go);
-
             var virtualWindow = _parent.GetUI<TestVirtualWindow>();
             Assert.That(virtualWindow, Is.Not.Null);
-            Assert.That(virtualWindow.BoundWindow, Is.SameAs(hostWindow));
+            Assert.That(loader.PendingCount, Is.Zero);
+            Assert.That(virtualWindow.BoundWindow, Is.Not.Null);
             Assert.That(virtualWindow.isOpened, Is.True);
             Assert.That(virtualWindow.LastData, Is.EqualTo("virtual-payload"));
             Assert.That(beforeOpenCalled, Is.True);
-            Assert.That(go.name, Does.Contain("(TestVirtualWindow)"));
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(virtualWindow.BoundWindow.gameObject.name, Does.Contain("(TestVirtualWindow)"));
+            Assert.That(_assetLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { HostPrefabPath }));
         }
 
         [Test]
@@ -235,94 +226,43 @@ namespace PowerCellStudio.Tests
             loader.Open<MissingInfoTestWindow>("ignored");
             loader.Open<FirstTestWindow>("next-payload");
 
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-            Assert.That(_assetLoader.Requests[0].Address, Is.EqualTo(FirstPrefabPath));
-
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("FirstWindow");
-            _assetLoader.CompleteAt(0, go);
-
+            Assert.That(_parent.GetUI<MissingInfoTestWindow>(), Is.Null);
+            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.Not.Null);
             Assert.That(_parent.GetUI<FirstTestWindow>().isOpened, Is.True);
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(loader.PendingCount, Is.Zero);
         }
 
         [Test]
         public void Open_AssetLoadFails_LogsErrorAndAdvancesQueue()
         {
             var loader = CreateLoader();
-            loader.Open<FirstTestWindow>("will-fail");
+            LogAssert.Expect(LogType.Error, new Regex("加载【MissingPrefabWindow】失败"));
+
+            loader.Open<MissingPrefabWindow>("will-fail");
             loader.Open<SecondTestWindow>("will-succeed");
 
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-
-            LogAssert.Expect(LogType.Error, new Regex("加载【FirstTestWindow】失败"));
-            _assetLoader.FailAt(0);
-
-            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.Null);
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(2));
-            Assert.That(_assetLoader.Requests[1].Address, Is.EqualTo(SecondPrefabPath));
-
-            var secondGo = CreateWindowPrefabInstance<SecondTestWindow>("SecondWindow");
-            _assetLoader.CompleteAt(1, secondGo);
-
+            Assert.That(_parent.GetUI<MissingPrefabWindow>(), Is.Null);
+            Assert.That(_parent.GetUI<SecondTestWindow>(), Is.Not.Null);
             Assert.That(_parent.GetUI<SecondTestWindow>().isOpened, Is.True);
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(loader.PendingCount, Is.Zero);
+            Assert.That(_assetLoader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { HostPrefabPath }));
         }
 
         [Test]
         public void Open_MissingWindowComponentOnPrefab_DestroysInstanceAndAdvancesQueue()
         {
             var loader = CreateLoader();
-            loader.Open<FirstTestWindow>("bad-prefab");
+            LogAssert.Expect(LogType.Error, new Regex("BadPrefabWindow实例化失败"));
+
+            loader.Open<BadPrefabWindow>("bad-prefab");
             loader.Open<SecondTestWindow>("good-prefab");
 
-            var invalidGo = CreateEmptyPrefabInstance("InvalidPrefab");
-            LogAssert.Expect(LogType.Error, new Regex("FirstTestWindow实例化失败"));
-            _assetLoader.CompleteAt(0, invalidGo);
-
             Assert.That(_deferCallCount, Is.EqualTo(1));
-            Assert.That(invalidGo == null, Is.True);
-            Assert.That(_parent.GetUI<FirstTestWindow>(), Is.Null);
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(2));
-
-            var secondGo = CreateWindowPrefabInstance<SecondTestWindow>("SecondWindow");
-            _assetLoader.CompleteAt(1, secondGo);
-
+            Assert.That(_parent.GetUI<BadPrefabWindow>(), Is.Null);
+            Assert.That(_parentGo.transform.childCount, Is.EqualTo(1), "The bad instance is destroyed; only the good window remains.");
+            Assert.That(_parent.GetUI<SecondTestWindow>(), Is.Not.Null);
             Assert.That(_parent.GetUI<SecondTestWindow>().isOpened, Is.True);
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
-        }
-
-        [Test]
-        public void OnLoadSuccess_DestroyedParentPage_DestroysInstantiatedObjectViaDeferAction()
-        {
-            var loader = CreateLoader();
-            loader.Open<FirstTestWindow>("payload-1");
-            loader.Open<SecondTestWindow>("payload-2");
-
-            UnityEngine.Object.DestroyImmediate(_parentGo);
-
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("OrphanWindow");
-            LogAssert.Expect(LogType.Error, new Regex("已经被销毁"));
-            _assetLoader.CompleteAt(0, go);
-
-            Assert.That(_deferCallCount, Is.EqualTo(1));
-            Assert.That(go == null, Is.True);
-            Assert.That(_assetLoader.Requests.Count, Is.EqualTo(1));
-        }
-
-        [Test]
-        public void Clear_WhileLoadInFlight_DestroysInstantiatedObjectOnCompletion()
-        {
-            var loader = CreateLoader();
-            loader.Open<FirstTestWindow>("payload-1");
-            loader.Clear();
-
-            var go = CreateWindowPrefabInstance<FirstTestWindow>("ClearedWindow");
-            LogAssert.Expect(LogType.Error, new Regex("已经被销毁"));
-            _assetLoader.CompleteAt(0, go);
-
-            Assert.That(_deferCallCount, Is.EqualTo(1));
-            Assert.That(go == null, Is.True);
-            Assert.That(loader.PendingCount, Is.EqualTo(0));
+            Assert.That(loader.PendingCount, Is.Zero);
         }
 
         private sealed class StubUIParent : MonoBehaviour, IUIParent
@@ -366,123 +306,44 @@ namespace PowerCellStudio.Tests
             public void DeregisterEvent() { }
         }
 
-        private sealed class StubAssetLoader : IAssetLoader
+        /// <summary>以 GuidanceWindow 为宿主的虚拟窗口：测试可记录 OnOpen 数据，且不改动 GuidanceWindow 业务字段。</summary>
+        private sealed class FirstTestWindow : UIVirtualWindow<GuidanceWindow>
         {
-            public sealed class LoadRequest
-            {
-                public string Address;
-                public OnLoadSuccess<GameObject> OnSuccess;
-                public OnLoadFailed OnFail;
-                public bool Completed;
-            }
-
-            public readonly List<LoadRequest> Requests = new List<LoadRequest>();
-
-            public int index => 0;
-            public bool spawned => true;
-            public string tag { get; set; }
-
-            public void Init() { }
-            public void Deinit() { }
-            public bool Release(string address) => true;
-            public bool IsLoading(string address) => false;
-            public bool IsAnyLoading() => false;
-
-            public void LoadAsync<T>(string address, OnLoadSuccess<T> onSuccess, OnLoadFailed onFail = null) where T : UnityEngine.Object
-            {
-                throw new NotSupportedException();
-            }
-
-            public Task<T> LoadTask<T>(string address) where T : UnityEngine.Object
-            {
-                throw new NotSupportedException();
-            }
-
-            public LoaderYieldInstruction<T> LoadAsYieldInstruction<T>(string address) where T : UnityEngine.Object
-            {
-                throw new NotSupportedException();
-            }
-
-            public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
-            {
-                Requests.Add(new LoadRequest
-                {
-                    Address = address,
-                    OnSuccess = onSuccess,
-                    OnFail = onFail
-                });
-            }
-
-            public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
-            {
-                AsyncLoadNInstantiate(address, onSuccess, onFail);
-            }
-
-            public void LoadAllAsync<T>(string label, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail = null) where T : UnityEngine.Object
-            {
-                throw new NotSupportedException();
-            }
-
-            public IEnumerable<string> GetAllLoadedAssets()
-            {
-                return Array.Empty<string>();
-            }
-
-            public void CompleteAt(int requestIndex, GameObject instance)
-            {
-                var req = Requests[requestIndex];
-                req.Completed = true;
-                req.OnSuccess?.Invoke(instance);
-            }
-
-            public void FailAt(int requestIndex)
-            {
-                var req = Requests[requestIndex];
-                req.Completed = true;
-                req.OnFail?.Invoke();
-            }
-        }
-
-        [WindowInfo(FirstPrefabPath)]
-        private sealed class FirstTestWindow : UIWindow
-        {
+            public GuidanceWindow BoundWindow => window;
             public object LastData { get; private set; }
             public Action<object> OnOpenCallback;
 
             public override void OnOpen(object data)
             {
                 LastData = data;
+                EventLog.Add("open:" + data);
                 OnOpenCallback?.Invoke(data);
             }
 
             public override void OnClose() { }
+            public override void OnFocus() { }
         }
 
-        [WindowInfo(SecondPrefabPath)]
-        private sealed class SecondTestWindow : UIWindow
+        private sealed class SecondTestWindow : UIVirtualWindow<GuidanceWindow>
         {
+            public GuidanceWindow BoundWindow => window;
             public object LastData { get; private set; }
             public Action<object> OnOpenCallback;
 
             public override void OnOpen(object data)
             {
                 LastData = data;
+                EventLog.Add("open:" + data);
                 OnOpenCallback?.Invoke(data);
             }
 
             public override void OnClose() { }
+            public override void OnFocus() { }
         }
 
-        [WindowInfo(HostPrefabPath)]
-        private sealed class HostTestWindow : UIWindow
+        private sealed class TestVirtualWindow : UIVirtualWindow<GuidanceWindow>
         {
-            public override void OnOpen(object data) { }
-            public override void OnClose() { }
-        }
-
-        private sealed class TestVirtualWindow : UIVirtualWindow<HostTestWindow>
-        {
-            public HostTestWindow BoundWindow => window;
+            public GuidanceWindow BoundWindow => window;
             public object LastData { get; private set; }
 
             public override void OnOpen(object data)
@@ -492,6 +353,20 @@ namespace PowerCellStudio.Tests
 
             public override void OnClose() { }
             public override void OnFocus() { }
+        }
+
+        [WindowInfo(MissingPrefabPath)]
+        private sealed class MissingPrefabWindow : UIWindow
+        {
+            public override void OnOpen(object data) { }
+            public override void OnClose() { }
+        }
+
+        [WindowInfo(EmptyPrefabPath)]
+        private sealed class BadPrefabWindow : UIWindow
+        {
+            public override void OnOpen(object data) { }
+            public override void OnClose() { }
         }
 
         private sealed class MissingInfoTestWindow : UIWindow

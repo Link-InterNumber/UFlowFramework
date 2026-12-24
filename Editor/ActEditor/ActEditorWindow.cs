@@ -1602,6 +1602,7 @@ namespace PowerCellStudio.Editor.Act
         {
             var asset = _session == null ? null : _session.CurrentAsset;
             _problems = ActValidator.Validate(asset, null);
+            MergePreviewProblems(asset);
             if (_timelineCanvas != null)
             {
                 _timelineCanvas.SetErrorNodes(_problems);
@@ -1613,6 +1614,42 @@ namespace PowerCellStudio.Editor.Act
             RefreshInspectorMessages();
             RefreshInspectorTimeProblem();
             RefreshTimelineFooter();
+        }
+
+        /// <summary>
+        /// 合并预览会话发现的问题（带目标对象的校验 Error、异步资源加载失败、运行期被禁用的节点 Error）：
+        /// 这些只存在于 <see cref="ActPreviewController.Problems"/>，静态校验看不到；合并后再用于时间轴红标、
+        /// 校验摘要与属性面板，使「坏节点被跳过」的节点也能被定位。
+        /// </summary>
+        private void MergePreviewProblems(ActAsset asset)
+        {
+            if (_preview == null || asset == null || !ReferenceEquals(_preview.Asset, asset))
+            {
+                return;
+            }
+
+            var previewProblems = _preview.Problems;
+            for (var i = 0; i < previewProblems.Count; i++)
+            {
+                var candidate = previewProblems[i];
+                var duplicate = false;
+                for (var j = 0; j < _problems.Count; j++)
+                {
+                    var existing = _problems[j];
+                    if (existing.TrackIndex == candidate.TrackIndex && existing.NodeIndex == candidate.NodeIndex &&
+                        existing.Scope == candidate.Scope && existing.Severity == candidate.Severity &&
+                        string.Equals(existing.Message, candidate.Message, StringComparison.Ordinal))
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+
+                if (!duplicate)
+                {
+                    _problems.Add(candidate);
+                }
+            }
         }
 
         private void RefreshValidationSummary()
@@ -1629,30 +1666,34 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            var errors = 0;
-            var warnings = 0;
-            for (var i = 0; i < _problems.Count; i++)
-            {
-                if (_problems[i].IsError)
-                {
-                    errors++;
-                }
-                else
-                {
-                    warnings++;
-                }
-            }
-
+            var summary = ActEditorValidation.Summarize(_problems);
+            var errors = summary.ErrorCount;
+            var warnings = summary.WarningCount;
             if (errors == 0 && warnings == 0)
             {
                 _validationButton.text = "✓ 校验通过 · 0 Error · 0 Warning";
                 _validationButton.style.color = SuccessColor;
             }
+            else if (summary.HasBlockingErrors)
+            {
+                var arrow = _validationDetailsOpen ? "  ▴" : "  ▾";
+                _validationButton.text = "✗ " + summary.BlockingErrorCount + " 个结构 Error（阻止预览）" +
+                                         (summary.NodeErrorCount > 0 ? " · " + summary.NodeErrorCount + " 个节点错误（将跳过）" : string.Empty) +
+                                         " · " + warnings + " Warning" + arrow;
+                _validationButton.style.color = DangerColor;
+            }
+            else if (summary.NodeErrorCount > 0)
+            {
+                var arrow = _validationDetailsOpen ? "  ▴" : "  ▾";
+                _validationButton.text = "⚠ " + summary.NodeErrorCount + " 个节点错误将被跳过（其余可预览）" +
+                                         " · " + warnings + " Warning" + arrow;
+                _validationButton.style.color = WarningColor;
+            }
             else
             {
                 var arrow = _validationDetailsOpen ? "  ▴" : "  ▾";
-                _validationButton.text = (errors > 0 ? "✗ " : "⚠ ") + errors + " Error · " + warnings + " Warning" + arrow;
-                _validationButton.style.color = errors > 0 ? DangerColor : WarningColor;
+                _validationButton.text = "⚠ 0 Error · " + warnings + " Warning" + arrow;
+                _validationButton.style.color = WarningColor;
             }
         }
 

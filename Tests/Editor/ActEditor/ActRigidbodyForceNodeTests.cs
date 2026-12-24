@@ -36,7 +36,6 @@ namespace PowerCellStudio.Tests
         {
             ActRigidbodyForceNode.ResetDiagnostics();
             ActRigidbody2DForceNode.ResetDiagnostics();
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 9909 });
             _asset3D = ActAsset.CreateNew();
             _asset3D.tracks.Clear();
             _asset2D = ActAsset.CreateNew();
@@ -46,13 +45,11 @@ namespace PowerCellStudio.Tests
             _body3D.useGravity = false;
             _runner3D = _target3D.AddComponent<ActRunner>();
             _runner3D.AutoUpdate = false;
-            _runner3D.SetAssetLoader(new ControlledAssetLoader { index = 9909 });
             _target2D = NewGameObject("Act09_2DTarget");
             _body2D = _target2D.AddComponent<Rigidbody2D>();
             _body2D.gravityScale = 0f;
             _runner2D = _target2D.AddComponent<ActRunner>();
             _runner2D.AutoUpdate = false;
-            _runner2D.SetAssetLoader(new ControlledAssetLoader { index = 9913 });
         }
 
         [TearDown]
@@ -512,7 +509,7 @@ namespace PowerCellStudio.Tests
         // ---------------------------------------------------------------- Play 门禁
 
         [Test]
-        public void Play_RejectsInvalidForceConfiguration_WithLocatedErrors_AndNeverStarts()
+        public void Play_InvalidForceConfiguration_DisablesOnlyThatNode_WithLocatedNodeErrors_AndNeverAppliesForce()
         {
             var cases = new (string Name, ActNode Node, bool Is2D, bool AddBody, bool Disable, string ExpectedMessage)[]
             {
@@ -555,7 +552,6 @@ namespace PowerCellStudio.Tests
 
                     var runner = map.AddComponent<ActRunner>();
                     runner.AutoUpdate = false;
-                    runner.SetAssetLoader(new ControlledAssetLoader { index = 9910 });
                     var failed = 0;
                     var started = 0;
                     runner.Failed += _ => failed++;
@@ -563,18 +559,34 @@ namespace PowerCellStudio.Tests
                     var asset = AssetWith(testCase.Node);
                     try
                     {
-                        Assert.That(runner.Play(asset), Is.False, testCase.Name + " 必须拒绝播放。");
-                        Assert.That(runner.State, Is.EqualTo(ActRunnerState.Error), testCase.Name);
-                        Assert.That(failed, Is.EqualTo(1), testCase.Name + " Failed 应触发一次。");
-                        Assert.That(started, Is.Zero, testCase.Name + " 不得进入 Playing。");
+                        Assert.That(runner.Play(asset), Is.True,
+                            testCase.Name + "：节点局部 Error 只禁用该节点，其余空时间线照常开始：" + DescribeProblems(runner.Problems));
+                        Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing), testCase.Name);
+                        Assert.That(failed, Is.Zero, testCase.Name + "：节点局部 Error 不触发 Failed。");
+                        Assert.That(started, Is.EqualTo(1), testCase.Name + " 照常进入 Playing。");
+                        Assert.That(runner.LastError, Is.Null, testCase.Name);
+                        Assert.That(runner.Problems.Any(p => p.BlocksPlayback), Is.False, testCase.Name);
                         var errors = Errors(runner.Problems);
                         Assert.That(errors.Count, Is.EqualTo(1), testCase.Name + ": " + DescribeProblems(runner.Problems));
+                        Assert.That(errors[0].Scope, Is.EqualTo(ActProblemScope.Node), testCase.Name);
+                        Assert.That(errors[0].BlocksPlayback, Is.False, testCase.Name);
                         Assert.That(errors[0].TrackIndex, Is.EqualTo(0), testCase.Name);
                         Assert.That(errors[0].NodeIndex, Is.EqualTo(0), testCase.Name);
                         Assert.That(errors[0].NodeId, Is.EqualTo("n"), testCase.Name);
                         Assert.That(errors[0].Message, Does.Contain(testCase.ExpectedMessage), testCase.Name);
                         Assert.That(runner.CurrentTime, Is.Zero, testCase.Name);
-                        Assert.That(runner.PhysicsStep(0.02f), Is.False, testCase.Name + "：Error 状态不执行物理步。");
+
+                        // The disabled node never enters / never applies force: no fixed-step calls at all.
+                        runner.Tick(0f);
+                        runner.PhysicsStep(0.02f);
+                        Assert.That(ActRigidbodyForceNode.DiagnosticFixedStepCalls, Is.Zero, testCase.Name);
+                        Assert.That(ActRigidbody2DForceNode.DiagnosticFixedStepCalls, Is.Zero, testCase.Name);
+                        Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing), testCase.Name);
+
+                        // The empty (all-disabled) timeline still completes at its Duration.
+                        runner.Tick(1f);
+                        Assert.That(runner.State, Is.EqualTo(ActRunnerState.Idle), testCase.Name);
+                        Assert.That(failed, Is.Zero, testCase.Name);
                         Assert.That(ActRigidbodyForceNode.DiagnosticFixedStepCalls, Is.Zero, testCase.Name);
                         Assert.That(ActRigidbody2DForceNode.DiagnosticFixedStepCalls, Is.Zero, testCase.Name);
                     }
@@ -790,7 +802,6 @@ namespace PowerCellStudio.Tests
             body.useGravity = false;
             var runner = target.AddComponent<ActRunner>();
             runner.AutoUpdate = false;
-            runner.SetAssetLoader(new ControlledAssetLoader { index = 9914 });
             var asset = AssetWith(
                 new FixedStepGateProbeNode { id = "gate-stop", start = 0f, length = 1f, stop = true },
                 Force3D("cont-stop", 0f, 1f, mode: ActForceApplyMode.Instant, forceMode: ForceMode.Impulse,

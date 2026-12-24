@@ -3,9 +3,11 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using PowerCellStudio.Act;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
 using UnityEngine;
 using UnityEngine.TestTools;
 
@@ -34,241 +36,6 @@ namespace PowerCellStudio.Tests.PlayMode
         }
     }
 
-    /// <summary>
-    /// PlayMode 测试用可控假加载器（IAssetLoader）：支持 <see cref="AudioClip"/> 与 <see cref="GameObject"/>（特效 Prefab），
-    /// 记录 LoadAsync/Release 调用；可挂起请求后手动完成/失败，也可同步自动完成/失败或抛异常。
-    /// 供 08 音效/特效 PlayMode 测试与后续 09/11 复用（同一程序集内）。
-    /// </summary>
-    public sealed class PlayModeFakeAssetLoader : IAssetLoader
-    {
-        public int index { get; set; } = 9818;
-        public bool spawned { get; private set; }
-        public string tag { get; set; }
-
-        public int InitCalls { get; private set; }
-        public int DeinitCalls { get; private set; }
-
-        public readonly List<string> LoadAddresses = new List<string>();
-        public readonly List<PlayModePendingLoad> Loads = new List<PlayModePendingLoad>();
-        public readonly List<string> OtherLoads = new List<string>();
-        public readonly List<string> ReleaseCalls = new List<string>();
-        public readonly List<string> ReleaseSuccesses = new List<string>();
-
-        public AudioClip DefaultClip;
-        public Func<string, AudioClip> ClipProvider;
-        public GameObject DefaultPrefab;
-        public Func<string, GameObject> PrefabProvider;
-        public bool AutoComplete;
-        public bool AutoFail;
-        public Exception ThrowOnLoad;
-
-        private readonly List<string> _loaded = new List<string>();
-
-        public void Init()
-        {
-            spawned = true;
-            InitCalls++;
-        }
-
-        public void Deinit()
-        {
-            spawned = false;
-            DeinitCalls++;
-        }
-
-        public bool Release(string address)
-        {
-            ReleaseCalls.Add(address);
-            if (_loaded.Remove(address))
-            {
-                ReleaseSuccesses.Add(address);
-                return true;
-            }
-
-            return false;
-        }
-
-        public bool IsLoading(string address)
-        {
-            for (var i = 0; i < Loads.Count; i++)
-            {
-                var load = Loads[i];
-                if (!load.Completed && !load.Failed && string.Equals(load.Address, address, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        public bool IsAnyLoading()
-        {
-            for (var i = 0; i < Loads.Count; i++)
-            {
-                var load = Loads[i];
-                if (!load.Completed && !load.Failed)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        public int PendingCount
-        {
-            get
-            {
-                var count = 0;
-                for (var i = 0; i < Loads.Count; i++)
-                {
-                    var load = Loads[i];
-                    if (!load.Completed && !load.Failed)
-                    {
-                        count++;
-                    }
-                }
-
-                return count;
-            }
-        }
-
-        public void LoadAsync<T>(string address, OnLoadSuccess<T> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadAddresses.Add(address);
-            if (typeof(T) != typeof(AudioClip) && typeof(T) != typeof(GameObject))
-            {
-                OtherLoads.Add(address);
-                return;
-            }
-
-            var load = new PlayModePendingLoad
-            {
-                Address = address,
-                AssetType = typeof(T),
-                Owner = this,
-                Success = asset => onSuccess?.Invoke((T)asset),
-                Failure = onFail
-            };
-            Loads.Add(load);
-
-            if (ThrowOnLoad != null)
-            {
-                var exception = ThrowOnLoad;
-                ThrowOnLoad = null;
-                throw exception;
-            }
-
-            if (AutoFail)
-            {
-                FailRequest(load);
-            }
-            else if (AutoComplete)
-            {
-                if (typeof(T) == typeof(AudioClip))
-                {
-                    CompleteRequest(load, ClipProvider != null ? ClipProvider(address) : DefaultClip);
-                }
-                else
-                {
-                    CompleteRequest(load, PrefabProvider != null ? PrefabProvider(address) : DefaultPrefab);
-                }
-            }
-        }
-
-        internal void CompleteRequest(PlayModePendingLoad load, UnityEngine.Object asset)
-        {
-            if (load == null || load.Completed || load.Failed)
-            {
-                return;
-            }
-
-            load.Completed = true;
-            if (asset != null)
-            {
-                _loaded.Add(load.Address);
-            }
-
-            load.InvokeSuccess(asset);
-        }
-
-        internal void FailRequest(PlayModePendingLoad load)
-        {
-            if (load == null || load.Completed || load.Failed)
-            {
-                return;
-            }
-
-            load.Failed = true;
-            load.InvokeFailure();
-        }
-
-#if !UNITY_WEBGL
-        public Task<T> LoadTask<T>(string address) where T : UnityEngine.Object => Task.FromResult<T>(null);
-#endif
-
-        public LoaderYieldInstruction<T> LoadAsYieldInstruction<T>(string address) where T : UnityEngine.Object => null;
-
-        public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
-        {
-            OtherLoads.Add(address);
-        }
-
-        public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            OtherLoads.Add(address);
-        }
-
-        public void LoadAllAsync<T>(string label, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            OtherLoads.Add(label);
-        }
-
-#if UNITY_EDITOR
-        public IEnumerable<string> GetAllLoadedAssets()
-        {
-            return new List<string>(_loaded);
-        }
-#endif
-    }
-
-    /// <summary>一次 PlayMode 假加载请求的句柄；可乱序完成/失败，也可在会话取消后迟到调用。</summary>
-    public sealed class PlayModePendingLoad
-    {
-        public string Address;
-        public Type AssetType;
-        public bool Completed { get; internal set; }
-        public bool Failed { get; internal set; }
-
-        internal PlayModeFakeAssetLoader Owner;
-        internal Action<UnityEngine.Object> Success;
-        internal OnLoadFailed Failure;
-
-        public void Complete(UnityEngine.Object asset = null)
-        {
-            Owner?.CompleteRequest(this, asset);
-        }
-
-        public void Fail()
-        {
-            Owner?.FailRequest(this);
-        }
-
-        internal void InvokeSuccess(UnityEngine.Object asset)
-        {
-            Success?.Invoke(asset);
-        }
-
-        internal void InvokeFailure()
-        {
-            Failure?.Invoke();
-        }
-    }
-
     /// <summary>PlayMode 测试用粒子系统配置：自然时长贡献 = Duration + DelayConstant。</summary>
     public readonly struct PlayModeParticleSpec
     {
@@ -284,20 +51,48 @@ namespace PowerCellStudio.Tests.PlayMode
         }
     }
 
+#if UNITY_EDITOR
     /// <summary>
     /// 08 音效 / 特效节点 PlayMode 测试基类：每个测试一个真实场景目标 GameObject（带 ActRunner，AutoUpdate 默认关闭）、
-    /// 内存 ActAsset、注入的假加载器；提供内存 AudioClip / ParticleSystem Prefab 构造与 PlayMode 清理。
-    /// 所有临时对象在 UnityTearDown 销毁并等待一帧，不把测试垃圾留在场景/工程里。
+    /// 内存 ActAsset，以及由 <see cref="AssetUtils.SpawnLoader"/> 创建并注入给 Runner 的真实框架加载器
+    /// （Editor PlayMode 下为 <c>EditorFallbackLoader</c>，按真实 <c>Assets/...</c> 路径从 AssetDatabase 同步加载）。
+    /// 测试使用工程既存 AudioClip 资产与临时 Prefab 资产（<see cref="PrefabUtility.SaveAsPrefabAsset"/>）；
+    /// 注入的加载器归测试所有，在 UnityTearDown 经 <see cref="AssetUtils.DeSpawnLoader"/> 归还。
+    /// 所有临时对象/资产在清理阶段销毁，不把测试垃圾留在场景/工程里。
     /// </summary>
     public abstract class PlayModeAudioVfxTestBase
     {
         protected const int SampleRate = 44100;
+
+        /// <summary>工程中真实存在的短音频片段；EditorFallbackLoader 以真实 Assets/... 路径同步加载它。</summary>
+        protected const string AudioAssetPath = "Assets/Res/Audio/Button.wav";
+
         private readonly List<UnityEngine.Object> _owned = new List<UnityEngine.Object>();
+        private string _tempFolder;
 
         protected GameObject Target { get; private set; }
         protected ActRunner Runner { get; private set; }
         protected ActAsset Asset { get; private set; }
-        protected PlayModeFakeAssetLoader Loader { get; private set; }
+        protected IAssetLoader Loader { get; private set; }
+
+        /// <summary>基础真实音频资产（与节点经加载器拿到的为同一资产实例），用于断言播放中的 clip。</summary>
+        protected AudioClip AudioAsset { get; private set; }
+
+        /// <summary>本测试保存临时 Prefab 资产的工程目录（首次访问时创建，UnityTearDown 整体删除）。</summary>
+        protected string TempFolder
+        {
+            get
+            {
+                if (_tempFolder == null)
+                {
+                    _tempFolder = "Assets/__Act08PlayMode_" + Guid.NewGuid().ToString("N");
+                    AssetDatabase.CreateFolder("Assets", Path.GetFileName(_tempFolder));
+                    Assert.That(AssetDatabase.IsValidFolder(_tempFolder), Is.True, "临时资产目录应创建成功：" + _tempFolder);
+                }
+
+                return _tempFolder;
+            }
+        }
 
         [UnitySetUp]
         public IEnumerator BaseSetUp()
@@ -312,8 +107,12 @@ namespace PowerCellStudio.Tests.PlayMode
             Runner.AutoUpdate = false;
             Asset = ActAsset.CreateNew();
             Asset.tracks.Clear();
-            Loader = new PlayModeFakeAssetLoader { index = 9818 };
+            // 真实框架加载器：Editor PlayMode 下 AssetUtils 返回池化的 EditorFallbackLoader（按真实 Assets/... 路径同步加载）。
+            // 注入的加载器归测试所有：Runner 只借用、绝不归还，因此 TearDown 里必须显式 AssetUtils.DeSpawnLoader。
+            Loader = AssetUtils.SpawnLoader("PlayModeAudioVfx");
             Runner.SetAssetLoader(Loader);
+            AudioAsset = AssetDatabase.LoadAssetAtPath<AudioClip>(AudioAssetPath);
+            Assert.That(AudioAsset, Is.Not.Null, "工程中应存在真实 AudioClip 资产：" + AudioAssetPath);
             yield return null;
         }
 
@@ -344,6 +143,18 @@ namespace PowerCellStudio.Tests.PlayMode
                 UnityEngine.Object.Destroy(Asset);
             }
 
+            if (Loader != null && Loader.spawned)
+            {
+                // 注入的加载器不归 Runner 归还：这里显式归还给 AssetLoaderPool（释放其已加载地址表并回收实例）。
+                AssetUtils.DeSpawnLoader(Loader);
+            }
+
+            if (!string.IsNullOrEmpty(_tempFolder) && AssetDatabase.IsValidFolder(_tempFolder))
+            {
+                AssetDatabase.DeleteAsset(_tempFolder);
+            }
+
+            _tempFolder = null;
             yield return null;
             yield return null;
             ActAudioNode.ResetDiagnostics();
@@ -352,6 +163,7 @@ namespace PowerCellStudio.Tests.PlayMode
             Runner = null;
             Asset = null;
             Loader = null;
+            AudioAsset = null;
             Time.timeScale = 1f;
         }
 
@@ -397,6 +209,7 @@ namespace PowerCellStudio.Tests.PlayMode
             return obj;
         }
 
+        /// <summary>运行时 AudioClip（用于目标上“用户原有声音”等不经过节点的场景；节点加载的 clip 必须是真实工程资产）。</summary>
         protected AudioClip NewClip(float seconds, string name)
         {
             var samples = Mathf.Max(1, Mathf.RoundToInt(seconds * SampleRate));
@@ -405,6 +218,10 @@ namespace PowerCellStudio.Tests.PlayMode
             return clip;
         }
 
+        /// <summary>
+        /// 内存 VFX 源对象（根 + 每个粒子系统一个子对象，设置 main.duration / main.startDelay / playOnAwake / loop=false）。
+        /// 仅作为保存临时 Prefab 资产的源；节点加载的是保存后的真实 Prefab 资产。
+        /// </summary>
         protected GameObject NewVfxPrefab(string name, params PlayModeParticleSpec[] particles)
         {
             var root = new GameObject(name);
@@ -416,7 +233,8 @@ namespace PowerCellStudio.Tests.PlayMode
                 var ps = child.AddComponent<ParticleSystem>();
                 var main = ps.main;
                 // PlayMode 里 ParticleSystem 默认 playOnAwake 会立刻开始播放；Unity 禁止对正在播放的系统设置 duration。
-                // 先关掉 playOnAwake 并完全停止，再配置 duration/startDelay 等，最后按需重新 Play。
+                // 先关掉 playOnAwake 并完全停止，再配置 duration/startDelay 等；playOnAwake 会随 Prefab 资产保存，
+                // 克隆实例在激活时自行开始播放（源对象本身不参与播放）。
                 main.playOnAwake = false;
                 ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 main.duration = particles[i].Duration;
@@ -429,32 +247,43 @@ namespace PowerCellStudio.Tests.PlayMode
                 emission.enabled = true;
                 emission.rateOverTime = 8f;
                 main.playOnAwake = particles[i].PlayOnAwake;
-                if (particles[i].PlayOnAwake)
-                {
-                    ps.Play();
-                }
             }
 
             return root;
         }
 
-        protected void UseSyncClip(AudioClip clip)
+        /// <summary>把内存源对象保存为临时 Prefab 资产（真实 .prefab 文件，可由 EditorFallbackLoader 按 Assets/... 路径加载）。</summary>
+        protected string SaveVfxPrefab(GameObject source, string fileName)
         {
-            Loader.AutoComplete = true;
-            Loader.AutoFail = false;
-            Loader.DefaultClip = clip;
-            Loader.ClipProvider = null;
+            Assert.That(source, Is.Not.Null, "需要有可保存的 VFX 源对象。");
+            var path = TempFolder + "/" + fileName + ".prefab";
+            var prefab = PrefabUtility.SaveAsPrefabAsset(source, path);
+            Assert.That(prefab, Is.Not.Null, "临时 VFX Prefab 资产应保存成功：" + path);
+            Assert.That(AssetDatabase.LoadAssetAtPath<GameObject>(path), Is.Not.Null, "临时 VFX Prefab 应可按路径加载：" + path);
+            return path;
         }
 
-        protected void UseSyncPrefab(GameObject prefab)
+        /// <summary>用一组粒子配置直接创建临时 Prefab 资产并返回其真实 Assets/... 路径（根对象名 = name）。</summary>
+        protected string CreateVfxPrefabAsset(string name, params PlayModeParticleSpec[] particles)
         {
-            Loader.AutoComplete = true;
-            Loader.AutoFail = false;
-            Loader.DefaultPrefab = prefab;
-            Loader.PrefabProvider = null;
+            return SaveVfxPrefab(NewVfxPrefab(name, particles), name);
+        }
+
+        /// <summary>按路径读取真实 Prefab 资产（用于断言源资产未被实例/运行期改写）。</summary>
+        protected static GameObject LoadPrefabAsset(string path)
+        {
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            Assert.That(prefab, Is.Not.Null, "工程量应存在 Prefab 资产：" + path);
+            return prefab;
         }
 
         // ---------------------------------------------------------------- 查询辅助
+
+        /// <summary>注入加载器当前登记为已加载的地址（EditorFallbackLoader.GetAllLoadedAssets；Release 成功后移除）。</summary>
+        protected List<string> LoadedAddresses()
+        {
+            return new List<string>(Loader.GetAllLoadedAssets());
+        }
 
         protected AudioSource[] AudioSources()
         {
@@ -506,4 +335,5 @@ namespace PowerCellStudio.Tests.PlayMode
             }
         }
     }
+#endif
 }

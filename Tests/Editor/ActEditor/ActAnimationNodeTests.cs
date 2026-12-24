@@ -126,7 +126,7 @@ namespace PowerCellStudio.Tests
         // ---------------------------------------------------------------- 校验
 
         [Test]
-        public void Validation_EmptyClipPath_IsLocatedError_AndBlocksPlayWithoutLoading()
+        public void Validation_EmptyClipPath_DisablesThoseNodesWithLocatedErrors_WithoutLoading_AndFixPlays()
         {
             var blank = Animation("blank", string.Empty, 0f, 1f);
             var spaces = Animation("spaces", "   ", 1f, 1f);
@@ -143,15 +143,23 @@ namespace PowerCellStudio.Tests
             }
 
             var failed = 0;
+            var started = 0;
             Runner.Failed += _ => failed++;
-            Assert.That(Runner.Play(Asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(Loader.LoadAddresses, Is.Empty, "An empty path must never reach the loader.");
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "blank" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
+            Runner.Started += _ => started++;
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "两个坏节点都被跳过；空时间线仍按 Duration 播完。");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "An empty path must never reach the loader.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero, "An empty path must never issue a LoadAsync.");
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "blank" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
                                                 p.Message.Contains("动画片段资源路径为空")), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.LastError, Does.Contain("轨道 1").And.Contain("节点 1").And.Contain("动画片段资源路径为空"),
-                Runner.LastError);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "spaces" && p.TrackIndex == 1 && p.NodeIndex == 0 &&
+                                                p.Message.Contains("动画片段资源路径为空")), Is.True, Describe(Runner.Problems));
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             AssertAnimatorOriginal("empty clip path must not touch the Animator");
 
@@ -159,12 +167,15 @@ namespace PowerCellStudio.Tests
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(Runner.Problems, Is.Empty);
-            blank.clip.assetPath = "Assets/Res/Act07Demo/clipA.anim";
-            spaces.clip.assetPath = "Assets/Res/Act07Demo/clipB.anim";
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f));
+            var clipA = CreateTempClipPath("clipA.anim", 1f, 10f);
+            var clipB = CreateTempClipPath("clipB.anim", 1f, 10f);
+            blank.clip.assetPath = clipA;
+            spaces.clip.assetPath = clipB;
             Assert.That(ActValidator.Validate(Asset, Target).Any(p => p.IsError), Is.False, Describe(ActValidator.Validate(Asset, Target)));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Both real temp clip assets are loaded once fixed.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipA, clipB }));
         }
 
         [TestCase(0f)]
@@ -175,18 +186,22 @@ namespace PowerCellStudio.Tests
         [TestCase(float.NegativeInfinity)]
         public void Validation_InvalidSpeedMultiplier_IsLocatedError(float speed)
         {
-            var node = Animation("speed", "clip.anim", 0f, 1f, speed: speed);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var node = Animation("speed", clipPath, 0f, 1f, speed: speed);
             AddTrack(node);
             var problems = ActValidator.Validate(Asset, null);
             Assert.That(problems.Any(p => p.IsError && p.NodeId == "speed" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
                                           p.Message.Contains("speedMultiplier")), Is.True, Describe(problems));
 
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f));
-            Assert.That(Runner.Play(Asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Loader.LoadAddresses, Is.Empty);
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "speed" && p.Message.Contains("speedMultiplier")), Is.True,
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "非法的 speedMultiplier 只禁用该节点。");
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "No clip asset is loaded for an invalid node.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "speed" && p.Message.Contains("speedMultiplier")), Is.True,
                 Describe(Runner.Problems));
+            Runner.Stop();
         }
 
         [TestCase(0.25f)]
@@ -203,11 +218,11 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void Validation_MissingAnimator_ReportedOnlyWhenTargetAvailable_AndBlocksPlay()
+        public void Validation_MissingAnimator_ReportedOnlyWhenTargetAvailable_AndDisablesOnlyThatNode()
         {
-            var node = Animation("anim", "clip.anim", 0f, 1f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var node = Animation("anim", clipPath, 0f, 1f);
             AddTrack(node);
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f));
 
             // Structural validation without a target cannot know about the Animator.
             Assert.That(ActValidator.Validate(Asset, null).Any(p => p.IsError), Is.False,
@@ -223,16 +238,23 @@ namespace PowerCellStudio.Tests
             var runner = NewRunner("Act07_NoAnimatorRunner", out var go);
             runner.SetAssetLoader(Loader);
             var failed = 0;
+            var started = 0;
             runner.Failed += _ => failed++;
-            Assert.That(runner.Play(Asset), Is.False, "Play must fail cleanly when the target has no Animator.");
-            Assert.That(runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(Loader.LoadAddresses, Is.Empty, "Missing Animator is detected at compile time before any load starts.");
-            Assert.That(runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.Message.Contains("Animator")), Is.True,
+            runner.Started += _ => started++;
+            Assert.That(runner.Play(Asset), Is.True, "缺 Animator 只禁用该节点，不使 Play 失败。");
+            Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(runner.LastError, Is.Null);
+            Assert.That(runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "Missing Animator is detected at compile time before any load starts.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
+            Assert.That(runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "anim" && p.Message.Contains("Animator")), Is.True,
                 Describe(runner.Problems));
-            Assert.That(runner.LastError, Does.Contain("Animator").And.Contain("轨道 1").And.Contain("节点 1"), runner.LastError);
             Assert.That(go.GetComponent<Animator>(), Is.Null);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
+            runner.Stop();
 
             // Adding an Animator to the target makes the same asset playable.
             noAnimator.AddComponent<Animator>();
@@ -245,8 +267,10 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Validation_AnimationOverlap_IsErrorOnBothSides_AndBlocksPlay()
         {
-            var a = Animation("a", "a.anim", 0f, 0.5f);
-            var b = Animation("b", "b.anim", 0.4f, 0.5f);
+            var clipA = CreateTempClipPath("a.anim", 1f, 10f);
+            var clipB = CreateTempClipPath("b.anim", 1f, 10f);
+            var a = Animation("a", clipA, 0f, 0.5f);
+            var b = Animation("b", clipB, 0.4f, 0.5f);
             AddTrack(a);
             AddTrack(b);
 
@@ -264,13 +288,13 @@ namespace PowerCellStudio.Tests
             Assert.That(bError.Message, Does.Contain("动画冲突").And.Contain("轨道 1").And.Contain("第 1 个节点")
                 .And.Contain("[0.4, 0.9)").And.Contain("[0, 0.5)"), bError.Message);
 
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f));
             var failed = 0;
             Runner.Failed += _ => failed++;
             Assert.That(Runner.Play(Asset), Is.False);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
             Assert.That(failed, Is.EqualTo(1));
-            Assert.That(Loader.LoadAddresses, Is.Empty, "Overlap is a validation error: no resource load starts.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "Overlap is a validation error: no resource load starts.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero);
             Assert.That(Runner.Problems.Count(p => p.IsError && p.Message.Contains("动画冲突")), Is.EqualTo(2), Describe(Runner.Problems));
             Assert.That(Runner.LastError, Does.Contain("动画冲突"), Runner.LastError);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
@@ -283,6 +307,7 @@ namespace PowerCellStudio.Tests
             Assert.That(okProblems.Any(p => p.IsError), Is.False, Describe(okProblems));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Both distinct real clip assets are loaded once overlap is fixed.");
         }
 
         [TestCase(0.2f, 0.3f, true)] // B inside A
@@ -334,7 +359,6 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Serialization_RoundTripsClipPathLoopSpeedAndTime()
         {
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f));
             var node = Animation("ser", "Assets/Res/Act07/roundtrip.anim", 0.5f, 2.5f, loop: true, speed: 1.75f);
             AddTrack(node);
             var path = TempFolder + "/RoundTrip.asset";
@@ -386,15 +410,16 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Enter_TakesOverAnimator_SamplesSourceTime_NonLoopStopsAtLastFrame_RestoresAndReplays()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            var node = Animation("anim", "clip.anim", 0f, 2f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var node = Animation("anim", clipPath, 0f, 2f);
             AddTrack(node);
 
             Assert.That(ActValidator.Validate(Asset, Target).Any(p => p.IsError), Is.False, Describe(ActValidator.Validate(Asset, Target)));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "Synchronous fake load: ready before Play returns.");
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { "clip.anim" }), "Prepare issues the load through the borrowed IAssetLoader.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "EditorFallbackLoader settles synchronously inside Play.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "Prepare issues one clip load through the borrowed IAssetLoader.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }), "The accepted real asset path is held by the loader.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero, "Nothing is released while the session is alive.");
             AssertAnimatorOriginal("the Animator is not touched until the node enters its interval");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
 
@@ -438,18 +463,21 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero, "PlayableGraph is destroyed on exit.");
             Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.EqualTo(7), "The end boundary is settled with u=1 before exit.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "The accepted clip is released exactly once at natural completion.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "No loaded address remains after natural completion.");
 
             // Node data was never written by the runtime.
             Assert.That(node.start, Is.Zero);
             Assert.That(node.length, Is.EqualTo(2f));
             Assert.That(node.loop, Is.False);
             Assert.That(node.speedMultiplier, Is.EqualTo(1f));
-            Assert.That(node.clip.assetPath, Is.EqualTo("clip.anim"));
+            Assert.That(node.clip.assetPath, Is.EqualTo(clipPath));
 
             // Replay loads again, takes over again, samples from 0 and restores again.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
-            Assert.That(Loader.LoadAddresses.Count, Is.EqualTo(2), "Each session asks the loader again (no stale clip cached in the node).");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Each session asks the loader again (no stale clip cached in the node).");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
             AssertAnimatorOriginal("before the replay's first Tick");
             Runner.Tick(0.25f); // t = 0.25 -> source 0.125 -> x 1.25
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
@@ -468,6 +496,8 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2), "One release per session.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [TestCase(true, false)]
@@ -479,8 +509,7 @@ namespace PowerCellStudio.Tests
             Animator.enabled = originalEnabled;
             Animator.applyRootMotion = originalRootMotion;
             Animator.cullingMode = AnimatorCullingMode.CullCompletely;
-            UseSyncClip(AnimationTestClips.LinearPositionX(1f, 10f));
-            AddTrack(Animation("anim", "clip.anim", 0f, 2f));
+            AddTrack(Animation("anim", CreateTempClipPath("clip.anim", 1f, 10f), 0f, 2f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
@@ -496,15 +525,18 @@ namespace PowerCellStudio.Tests
             Assert.That(Animator.cullingMode, Is.EqualTo(AnimatorCullingMode.CullCompletely));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
         public void NonLoop_SpeedMultiplierCompletesClipEarly_ThenHoldsLastFrame_EvenIfClipWrapModeLoops()
         {
             // Clip wrapMode=Loop is ignored: the node's loop flag governs; non-loop clamps source to [0, D].
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f, wrapMode: WrapMode.Loop);
-            UseSyncClip(clip);
-            AddTrack(Animation("anim", "clip.anim", 0f, 2f, loop: false, speed: 2f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f, wrapMode: WrapMode.Loop);
+            Assert.That(LoadTempClip(clipPath).wrapMode, Is.EqualTo(WrapMode.Loop),
+                "The persisted temp clip must keep its Loop wrap mode for this scenario.");
+            AddTrack(Animation("anim", clipPath, 0f, 2f, loop: false, speed: 2f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Runner.Tick(0.25f); // t=0.25 -> rate = 2*1/2 = 1 -> source 0.25 -> x 2.5
@@ -524,16 +556,17 @@ namespace PowerCellStudio.Tests
             AssertAnimatorOriginal("after node end");
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
         public void Loop_WrapsModuloNaturalDuration_AtEndAndMidNode()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
 
             // (a) loop with multiplier 1: one full pass over the node; source wraps to 0 at the final boundary.
-            AddTrack(Animation("loop1", "clip.anim", 0f, 2f, loop: true, speed: 1f));
+            AddTrack(Animation("loop1", clipPath, 0f, 2f, loop: true, speed: 1f));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Runner.Tick(0.5f); // t=0.5 -> src 0.25 -> 2.5
             AssertX(2.5f, "loop L=2 t=0.5");
@@ -555,7 +588,7 @@ namespace PowerCellStudio.Tests
 
             // (b) loop with multiplier 2: rate = 2*1/2 = 1 -> source wraps mid-node at t=1.0 (and again at t=2.0).
             Asset.tracks.Clear();
-            AddTrack(Animation("loop2", "clip.anim", 0f, 2f, loop: true, speed: 2f));
+            AddTrack(Animation("loop2", clipPath, 0f, 2f, loop: true, speed: 2f));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Runner.Tick(0.25f); // t=0.25 -> src 0.25 -> 2.5
             AssertX(2.5f, "loop mult=2 t=0.25");
@@ -575,6 +608,9 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Each Play session loads the clip once.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2), "Each session releases its accepted clip once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         // ---------------------------------------------------------------- 时长拉伸
@@ -582,9 +618,9 @@ namespace PowerCellStudio.Tests
         [Test]
         public void TimeStretch_SameLocalTime_SourceProgressInverselyProportionalToLength_WithEvidence()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            var node = Animation("stretch", "clip.anim", 0f, 2f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var clip = LoadTempClip(clipPath);
+            var node = Animation("stretch", clipPath, 0f, 2f);
             AddTrack(node);
 
             // Hand-calculated expectations (D = clip.length = 1, speedMultiplier = 1):
@@ -682,9 +718,8 @@ namespace PowerCellStudio.Tests
         [Test]
         public void LiveLengthEdit_NextEvaluationUsesNewRate_WithoutRebuild_AndRebuiltSessionMatches()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            var node = Animation("live", "clip.anim", 0f, 2f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var node = Animation("live", clipPath, 0f, 2f);
             AddTrack(node);
 
             var rows = new StringBuilder();
@@ -755,9 +790,8 @@ namespace PowerCellStudio.Tests
         [Test]
         public void SpeedMultiplier_ScalesSourceRate_AndRunnerSpeed_OnlyScalesTimeAdvance()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            var node = Animation("speed", "clip.anim", 0f, 2f);
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            var node = Animation("speed", clipPath, 0f, 2f);
             AddTrack(node);
 
             // speedMultiplier scales the local mapping: L=2, D=1 -> base rate 0.5; mult=2 -> rate 1; mult=0.5 -> rate 0.25.
@@ -819,9 +853,8 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Seek_ArbitraryTimes_MatchesForwardPlayback_AndRestoresAnimatorAfterLeaving()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("seek", "clip.anim", 0.5f, 1f)); // [0.5, 1.5), rate = 1
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("seek", clipPath, 0.5f, 1f)); // [0.5, 1.5), rate = 1
             Target.transform.localPosition = new Vector3(7.25f, 0f, 0f); // sentinel for "never sampled"
 
             var times = new[] { 0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.4f, 1.5f };
@@ -910,9 +943,8 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Pause_DoesNotSample_AndResumeContinuesMapping()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("pause", "clip.anim", 0f, 2f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("pause", clipPath, 0f, 2f));
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Runner.Tick(0.5f);
             AssertX(2.5f, "t=0.5");
@@ -935,16 +967,18 @@ namespace PowerCellStudio.Tests
         [Test]
         public void SequentialAnimationNodes_OnSameTarget_HandOffCleanly_AndReleaseEachAcceptedClipOnce()
         {
-            var clipA = AnimationTestClips.LinearPositionX(1f, 10f, "clipA");
-            var clipB = AnimationTestClips.LinearPositionX(1f, 20f, "clipB");
+            var clipA = CreateTempClipPath("a.anim", 1f, 10f, clipName: "clipA");
+            var clipB = CreateTempClipPath("b.anim", 1f, 20f, clipName: "clipB");
             // A and B are endpoint-adjacent on the same target (allowed): A [0,1), B [1,2).
-            AddTrack(Animation("a", "a.anim", 0f, 1f));
-            AddTrack(Animation("b", "b.anim", 1f, 1f));
-            UseSyncClips(address => address == "a.anim" ? clipA : clipB);
+            AddTrack(Animation("a", clipA, 0f, 1f));
+            AddTrack(Animation("b", clipB, 1f, 1f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { "a.anim", "b.anim" }),
-                "All animation clip loads in the session are initiated during Prepare, at once.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2),
+                "All distinct animation clip addresses in the session are loaded once during Prepare.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipA, clipB }),
+                "Both accepted clip addresses are held by the loader while the session plays.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
             AssertAnimatorOriginal("before first Tick");
 
@@ -974,28 +1008,29 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EquivalentTo(new[] { "a.anim", "b.anim" }),
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2),
                 "Each accepted address is released once when the session ends.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EquivalentTo(new[] { "a.anim", "b.anim" }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "Both accepted addresses were removed from the loader at session end.");
 
             // Replay works after the natural completion.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(4), "Replay loads both clips again for the fresh session.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipA, clipB }));
             Runner.Tick(0.25f); // A local 0.25 -> x 2.5
             AssertX(2.5f, "replay A t=0.25");
             AssertAnimatorTakenOver("replay A");
             Runner.Stop();
             AssertAnimatorOriginal("after replay Stop");
-            Assert.That(Loader.ReleaseCalls.Count(x => x == "a.anim"), Is.EqualTo(2), "One release per session for A.");
-            Assert.That(Loader.ReleaseCalls.Count(x => x == "b.anim"), Is.EqualTo(2), "One release per session for B (accepted before Prepare completed).");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(4), "One release per accepted address per session (A and B, twice).");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
         }
 
         [Test]
         public void ActLoop_RewindsAnimationGraphPerRound_AndRestoresOnStop()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("loop", "clip.anim", 0f, 0.5f, loop: true)); // node loop=true; D=1 -> rate = 2
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("loop", clipPath, 0f, 0.5f, loop: true)); // node loop=true; D=1 -> rate = 2
             Runner.Loop = true;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
@@ -1026,18 +1061,19 @@ namespace PowerCellStudio.Tests
             AssertAnimatorOriginal("Stop mid round 2 restores the original Animator");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(ActAnimationNode.DiagnosticGraphsDestroyed));
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }), "Loop rounds do not reload or re-release the clip.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "Loop rounds do not reload the clip.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Loop rounds do not re-release the clip.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
         public void TwoRunners_SameAsset_KeepIndependentAnimatorSessions()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
 
-            var runner2 = NewRunner("Act07_SecondRunner", out var go2);
-            var loader2 = new RecordingAssetLoader { index = 9811, AutoComplete = true, DefaultClip = clip };
+            var runner2 = NewTrackedRunner("Act07_SecondRunner", out var go2);
+            var loader2 = SpawnTestLoader();
             runner2.SetAssetLoader(loader2);
             var animator2 = go2.AddComponent<Animator>();
             animator2.runtimeAnimatorController = OriginalController;
@@ -1047,8 +1083,9 @@ namespace PowerCellStudio.Tests
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(runner2.Play(Asset), Is.True, Describe(runner2.Problems));
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { "clip.anim" }));
-            Assert.That(loader2.LoadAddresses, Is.EqualTo(new[] { "clip.anim" }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
+            Assert.That(loader2.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Each runner loads the clip in its own session.");
 
             Runner.Tick(0.25f);
             runner2.Tick(0.25f);
@@ -1069,8 +1106,10 @@ namespace PowerCellStudio.Tests
             Assert.That(animator2.enabled, Is.True);
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.EqualTo(1), "Only runner 2's graph remains active.");
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1), "Runner 1's graph was destroyed on Stop.");
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }));
-            Assert.That(loader2.ReleaseCalls, Is.Empty, "Runner 2's loader is not touched when runner 1 stops.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Runner 1's session released its accepted address once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "Runner 1's loader released the clip when runner 1 stopped.");
+            Assert.That(loader2.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "Runner 2's loader is not touched when runner 1 stops.");
 
             runner2.Tick(0.25f); // t=0.5 -> x 5
             AssertXOf(go2, 5f, "runner 2 t=0.5");
@@ -1080,8 +1119,9 @@ namespace PowerCellStudio.Tests
             Assert.That(runner2.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(animator2.runtimeAnimatorController, Is.SameAs(OriginalController));
             Assert.That(animator2.enabled, Is.False);
-            Assert.That(loader2.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }));
-            Assert.That(Loader.LoadAddresses.Count, Is.EqualTo(1), "Each runner loads in its own session; the shared asset keeps independent state.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2), "Runner 2's natural end released its accepted address once.");
+            Assert.That(loader2.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Each runner loads in its own session; the shared asset keeps independent state.");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
         }
 
@@ -1090,13 +1130,15 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Stop_BeforeStart_LeavesUntouchedAnimator_AndReleasesAcceptedClipOnce()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("later", "clip.anim", 0.5f, 1f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("later", clipPath, 0.5f, 1f));
             Target.transform.localPosition = new Vector3(3.5f, 0f, 0f); // sentinel: never sampled
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }),
+                "The accepted clip is held even though the node has not entered yet.");
             Runner.Tick(0.25f);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero, "The node never entered its interval.");
             AssertAnimatorOriginal("before node start the Animator is untouched");
@@ -1106,21 +1148,22 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             AssertAnimatorOriginal("Stop before start leaves the Animator untouched");
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }),
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
                 "A clip accepted during Prepare is released exactly once even if the node never entered.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { "clip.anim" }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             Runner.Stop();
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "Repeated Stop never releases twice.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Repeated Stop never releases twice.");
         }
 
         [Test]
         public void Dispose_MidInterval_RestoresAnimator_DestroysGraph_AndReleasesClipOnce()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("anim", "clip.anim", 0f, 2f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 2f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
             Runner.Tick(0.5f);
             AssertX(2.5f, "t=0.5");
             AssertAnimatorTakenOver("before dispose");
@@ -1131,27 +1174,25 @@ namespace PowerCellStudio.Tests
             AssertAnimatorOriginal("Dispose (OnDestroy path) restores the Animator");
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }), "Dispose releases the accepted clip once.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Dispose releases the accepted clip once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             Runner.Dispose();
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "Repeated Dispose is idempotent.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Repeated Dispose is idempotent.");
         }
 
         [Test]
         public void EmptyClip_NaturalDurationZero_IsWarningNotError_AndSamplesZeroSafely()
         {
             // A clip with a single key at t=0 has natural duration 0. Sampling must stay safe (no NaN/division by zero, no throw).
-            var emptyClip = new AnimationClip { name = "Act07_EmptyClip" };
-            emptyClip.SetCurve(string.Empty, typeof(Transform), AnimationTestClips.PositionXChannel,
-                new AnimationCurve(new Keyframe(0f, 5f)));
-            Assert.That(emptyClip.length, Is.EqualTo(0f).Within(1e-6f), "A single key at t=0 yields a zero-length clip.");
-            Loader.AutoComplete = true;
-            Loader.DefaultClip = emptyClip;
-            AddTrack(Animation("empty", "empty.anim", 0f, 1f));
+            var emptyPath = CreateTempZeroLengthClip("empty.anim", 5f);
+            AddTrack(Animation("empty", emptyPath, 0f, 1f));
             Target.transform.localPosition = new Vector3(3f, 0f, 0f);
 
             var warnings = 0;
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), Describe(Runner.Problems));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "The zero-length real clip asset loads through the fallback loader.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { emptyPath }));
             warnings = Runner.Problems.Count(p => !p.IsError && p.Message.Contains("自然时长为 0"));
             Assert.That(Runner.Problems.Any(p => p.IsError), Is.False, Describe(Runner.Problems));
             Assert.That(warnings, Is.EqualTo(1), "A zero-length clip is a non-blocking warning: " + Describe(Runner.Problems));
@@ -1176,29 +1217,43 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             AssertAnimatorOriginal("after zero-length clip node end");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
-        public void AnimatorDestroyedAfterPrepare_EntersErrorWithLocatedProblem()
+        public void AnimatorDestroyedAfterPrepare_DisablesOnlyThatNode_WithLocatedNodeError()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            UseSyncClip(clip);
-            AddTrack(Animation("anim", "clip.anim", 0f, 1f));
+            var clipPath = CreateTempClipPath("clip.anim", 1f, 10f);
+            AddTrack(Animation("anim", clipPath, 0f, 1f));
             var failed = 0;
             Runner.Failed += _ => failed++;
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
 
             UnityEngine.Object.DestroyImmediate(Animator);
             Runner.Tick(0.25f);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error), "A missing Animator at enter time must not silently skip.");
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "A missing Animator at enter time disables only that node; it is not a global error.");
+            Assert.That(failed, Is.Zero);
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "anim" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
                                                 p.Message.Contains("Animator")), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero, "No graph may stay alive after the failure.");
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "clip.anim" }), "Runtime error cleanup releases the accepted clip once.");
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "anim" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
-                                                p.Message.Contains("Animator")), Is.True, Describe(Runner.Problems));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero,
+                "The session is still alive; the accepted clip is released when the session ends.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { clipPath }));
+
+            Runner.Tick(0.75f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "Disabled-only timeline completes at its Duration.");
+            Assert.That(failed, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Natural end releases the accepted clip once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            Assert.That(Runner.Problems.Count(p => p.IsError && p.NodeId == "anim" && p.Message.Contains("Animator")), Is.EqualTo(1));
         }
     }
 }

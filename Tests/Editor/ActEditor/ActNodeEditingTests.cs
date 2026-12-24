@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using PowerCellStudio.Editor.Act;
@@ -265,52 +264,6 @@ namespace PowerCellStudio.Tests
         private sealed class Runtime : ActNodeRuntime { }
     }
 
-    public sealed class FakeAssetLoader : IAssetLoader
-    {
-        public int LoadCalls { get; private set; }
-        public int index => 0;
-        public bool spawned => false;
-        public string tag { get; set; }
-        public void Init() { }
-        public void Deinit() { }
-        public bool Release(string address) => true;
-        public bool IsLoading(string address) => false;
-        public bool IsAnyLoading() => false;
-
-        public void LoadAsync<T>(string address, OnLoadSuccess<T> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadCalls++;
-        }
-
-#if !UNITY_WEBGL
-        public Task<T> LoadTask<T>(string address) where T : UnityEngine.Object => Task.FromResult<T>(null);
-#endif
-        public LoaderYieldInstruction<T> LoadAsYieldInstruction<T>(string address) where T : UnityEngine.Object => null;
-
-        public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            LoadCalls++;
-        }
-
-        public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            LoadCalls++;
-        }
-
-        public void LoadAllAsync<T>(string label, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadCalls++;
-        }
-
-#if UNITY_EDITOR
-        public IEnumerable<string> GetAllLoadedAssets() => Enumerable.Empty<string>();
-#endif
-    }
-
     public class ActNodeEditingTests
     {
         private ActAsset _asset;
@@ -381,7 +334,7 @@ namespace PowerCellStudio.Tests
         {
             var target = new GameObject("ActNodeEditingTests_Target");
             var runner = target.AddComponent<ActRunner>();
-            var loader = new FakeAssetLoader();
+            var loader = AssetUtils.SpawnLoader("ActNodeEditingTests");
             var node = new RuntimeProbe { length = 2f, start = 1f, speedMultiplier = 2f };
             var problems = new List<ActProblem>();
             var validation = new ActNodeValidationContext(target, 2, 5, node, problems);
@@ -391,6 +344,7 @@ namespace PowerCellStudio.Tests
                 Assert.That(context.Target, Is.SameAs(target));
                 Assert.That(context.Runner, Is.SameAs(runner));
                 Assert.That(context.Loader, Is.SameAs(loader));
+                Assert.That(loader.spawned, Is.True, "SpawnLoader hands out an initialised pooled loader.");
                 Assert.That(context.Node, Is.SameAs(node));
                 Assert.That(context.TrackIndex, Is.EqualTo(2));
                 Assert.That(context.NodeIndex, Is.EqualTo(5));
@@ -423,6 +377,7 @@ namespace PowerCellStudio.Tests
             }
             finally
             {
+                AssetUtils.DeSpawnLoader(loader);
                 UnityEngine.Object.DestroyImmediate(target);
             }
         }
@@ -431,19 +386,22 @@ namespace PowerCellStudio.Tests
         public void Runner_ProvidesLoaderInjectionSeamAndIsSinglePerGameObject()
         {
             var target = new GameObject("ActNodeEditingTests_Target");
+            var loader = AssetUtils.SpawnLoader("ActNodeEditingTests");
             try
             {
                 var runner = target.AddComponent<ActRunner>();
-                var loader = new FakeAssetLoader();
                 Assert.That(runner.AssetLoader, Is.Null);
                 runner.SetAssetLoader(loader);
                 Assert.That(runner.AssetLoader, Is.SameAs(loader));
+                Assert.That(loader.spawned, Is.True, "The runner borrows the injected loader without deinitialising it.");
                 runner.SetAssetLoader(null);
                 Assert.That(runner.AssetLoader, Is.Null);
+                Assert.That(loader.spawned, Is.True, "The injected loader stays caller-owned after it is detached.");
                 Assert.That(typeof(ActRunner).GetCustomAttribute<DisallowMultipleComponent>(), Is.Not.Null);
             }
             finally
             {
+                AssetUtils.DeSpawnLoader(loader);
                 UnityEngine.Object.DestroyImmediate(target);
             }
         }

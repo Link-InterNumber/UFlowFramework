@@ -15,7 +15,7 @@ namespace PowerCellStudio.Tests
     /// Ticket 11 自定义节点指南示例（<see cref="ActGuideLightNode"/>，与 docs/act-editor-guide.md 的代码块一致）的自动化验证：
     ///  - 无需改编辑器/注册表代码，重新编译后自动进入节点库（分类、显示名、描述、关键词、搜索）；
     ///  - 可被拖入/实例化并作为普通 ActAsset 的 SerializeReference 节点序列化、经 Runner 真实执行（Restore / Keep / Loop）；
-    ///  - 缺少目标组件 / 非有限数值通过 Validate 报结构化 Error 并阻止播放；
+    ///  - 缺少目标组件 / 非有限数值通过 Validate 报节点范围 Error，只禁用并跳过该节点（不阻塞其余节点）；
     ///  - 没有自定义绘制器时属性面板自动出现全部公开字段（PropertyField 自动字段），且字段编辑走 SerializedProperty/Undo。
     /// </summary>
     public class ActGuideExampleNodeTests : ActRuntimeTestBase
@@ -31,7 +31,6 @@ namespace PowerCellStudio.Tests
             _asset.tracks.Clear();
             _light = Target.AddComponent<Light>();
             _light.intensity = 2f;
-            Runner.SetAssetLoader(new ControlledAssetLoader { index = 11130 });
         }
 
         [TearDown]
@@ -149,21 +148,35 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void GuideExample_MissingTargetComponent_BlocksPlayWithLocatedError()
+        public void GuideExample_MissingTargetComponent_DisablesOnlyThatNode_WithLocatedNodeError()
         {
             AddGuideTrack(_asset, new ActGuideLightNode { id = "guide-missing-play", start = 0f, length = 0.5f });
             var plain = NewGameObject("Act11_GuideRunnerWithoutLight");
             var runner = plain.AddComponent<ActRunner>();
             runner.AutoUpdate = false;
-            runner.SetAssetLoader(new ControlledAssetLoader { index = 11131 });
+            var started = 0;
+            var completed = 0;
+            var failed = 0;
+            runner.Started += _ => started++;
+            runner.Completed += _ => completed++;
+            runner.Failed += _ => failed++;
             try
             {
-                Assert.That(runner.Play(_asset), Is.False);
-                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Error));
-                Assert.That(runner.LastError, Does.Contain("Light"));
-                Assert.That(runner.Problems.Any(p => p.IsError && p.NodeId == "guide-missing-play" && p.Message.Contains("Light")), Is.True,
+                Assert.That(runner.Play(_asset), Is.True, Describe(runner.Problems));
+                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Playing), "只禁用坏节点；空时间线仍按 Duration 播完。");
+                Assert.That(runner.LastError, Is.Null, "节点局部 Error 不设置 LastError。");
+                Assert.That(started, Is.EqualTo(1));
+                Assert.That(failed, Is.Zero);
+                Assert.That(runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                    p.NodeId == "guide-missing-play" && p.Message.Contains("Light")), Is.True,
                     Describe(runner.Problems));
                 Assert.That(plain.GetComponent<Light>(), Is.Null, "Play never adds components on its own.");
+
+                runner.Tick(0.5f);
+                Assert.That(runner.State, Is.EqualTo(ActRunnerState.Idle));
+                Assert.That(completed, Is.EqualTo(1));
+                Assert.That(failed, Is.Zero);
+                Assert.That(plain.GetComponent<Light>(), Is.Null, "The disabled node never ran or added components.");
             }
             finally
             {

@@ -76,6 +76,8 @@ namespace PowerCellStudio.Editor.Act
         private ActNodeRef _nodeDragPressedRef;
         private bool _nodeDragPressedWasSelected;
         private ActDragSession _nodeDragSession;
+        private bool _pointerCaptureOutHandling;
+        private bool _releasingTimelinePointer;
 
         // ------------------------------------------------------------------ build
 
@@ -416,6 +418,7 @@ namespace PowerCellStudio.Editor.Act
             _rulerCanvas.RegisterCallback<PointerDownEvent>(OnRulerPointerDown);
             rootVisualElement.RegisterCallback<PointerMoveEvent>(OnTimelinePointerMove);
             rootVisualElement.RegisterCallback<PointerUpEvent>(OnTimelinePointerUp);
+            rootVisualElement.RegisterCallback<PointerCaptureOutEvent>(OnTimelinePointerCaptureOut);
 
             _timelineScroll.RegisterCallback<WheelEvent>(OnTimelineWheel, TrickleDown.TrickleDown);
             _rulerScroll.RegisterCallback<WheelEvent>(OnTimelineWheel, TrickleDown.TrickleDown);
@@ -445,6 +448,7 @@ namespace PowerCellStudio.Editor.Act
             {
                 rootVisualElement.UnregisterCallback<PointerMoveEvent>(OnTimelinePointerMove);
                 rootVisualElement.UnregisterCallback<PointerUpEvent>(OnTimelinePointerUp);
+                rootVisualElement.UnregisterCallback<PointerCaptureOutEvent>(OnTimelinePointerCaptureOut);
             }
 
             if (_timelineScroll != null)
@@ -889,18 +893,17 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            var errors = 0;
-            for (var i = 0; i < _problems.Count; i++)
+            var summary = ActEditorValidation.Summarize(_problems);
+            if (summary.HasBlockingErrors)
             {
-                if (_problems[i].IsError)
-                {
-                    errors++;
-                }
+                _timelineFooterLabel.text = "✗ 当前 Act 有 " + summary.BlockingErrorCount +
+                    " 个结构 Error，已阻止预览/播放：带错误的节点块以红色描边；详情见上方校验摘要或选中节点的属性面板。" +
+                    (summary.NodeErrorCount > 0 ? "另有 " + summary.NodeErrorCount + " 个节点错误，修复结构错误后这些节点将被跳过。" : string.Empty);
+                _timelineFooterLabel.style.color = DangerColor;
             }
-
-            if (errors > 0)
+            else if (summary.NodeErrorCount > 0)
             {
-                _timelineFooterLabel.text = "⚠ 当前 Act 有 " + errors + " 个 Error：带错误的节点块以红色描边；详情见上方校验摘要或选中节点的属性面板。";
+                _timelineFooterLabel.text = "⚠ 有 " + summary.NodeErrorCount + " 个节点出问题（红色描边）：预览/播放时会跳过这些节点，其余节点照常执行；详情见上方校验摘要或选中节点的属性面板。";
                 _timelineFooterLabel.style.color = WarningColor;
             }
             else
@@ -953,7 +956,7 @@ namespace PowerCellStudio.Editor.Act
 
             _scrubActive = true;
             _scrubPointerId = evt.pointerId;
-            CapturePointer(_rulerCanvas, evt.pointerId);
+            CaptureTimelinePointer(evt.pointerId);
             ScrubToPanelPoint(new Vector2(evt.position.x, evt.position.y));
             evt.StopPropagation();
         }
@@ -1003,13 +1006,30 @@ namespace PowerCellStudio.Editor.Act
         /// </summary>
         private void ScrubPreviewTo(float time)
         {
-            if (_preview == null || _preview.IsPlayDomain || _preview.IsSuspendedForPlay || _preview.IsDisposed)
+            if (_preview == null || _preview.IsSuspendedForPlay || _preview.IsDisposed)
             {
                 return;
             }
 
             if (_preview.Asset == null)
             {
+                return;
+            }
+
+            if (_preview.IsPlayDomain)
+            {
+                // Play 模式隔离预览同样允许拖动播放头：暂停真实 Runner 并静默 Seek 到目标时间，
+                // 克隆立即求值；之后「▶ 播放」从该时间继续。
+                if (_preview.PlayHost == null || !_preview.PlayHost.Succeeded)
+                {
+                    return;
+                }
+
+                if (!_preview.ScrubTo(time) && !string.IsNullOrEmpty(_preview.LastActionMessage))
+                {
+                    ShowTimelineWarningFeedback("无法擦洗预览：" + _preview.LastActionMessage);
+                }
+
                 return;
             }
 
@@ -1022,6 +1042,32 @@ namespace PowerCellStudio.Editor.Act
             {
                 ShowTimelineWarningFeedback("无法擦洗预览：" + _preview.LastActionMessage);
             }
+        }
+
+        /// <summary>
+        /// 指针捕获在 PointerUp 之前被收回（编辑器失去焦点、系统弹窗等）：UI Toolkit 不再投递 up，
+        /// 必须主动取消进行中的时间轴手势，否则手势标志会一直为真，时间轴拒绝后续所有操作。
+        /// </summary>
+        private void OnTimelinePointerCaptureOut(PointerCaptureOutEvent evt)
+        {
+            if (_pointerCaptureOutHandling || _releasingTimelinePointer || rootVisualElement == null ||
+                !ReferenceEquals(evt.target, rootVisualElement) || !IsTimelineGestureBusy())
+            {
+                return;
+            }
+
+            _pointerCaptureOutHandling = true;
+            try
+            {
+                CancelTimelineGesture();
+            }
+            finally
+            {
+                _pointerCaptureOutHandling = false;
+            }
+
+            RefreshTimelineCanvasState();
+            ShowTimelineWarningFeedback("指针捕获被中断（窗口失去焦点或捕获被收回）：已取消本次拖动，未修改资产。");
         }
 
         // ------------------------------------------------------------------ wheel
@@ -1067,19 +1113,37 @@ namespace PowerCellStudio.Editor.Act
             return _scrubActive || _panActive || _marqueePointerDown || _marqueeActive || _nodeDragPointerDown || _nodeDragStarted;
         }
 
-        private static void CapturePointer(VisualElement element, int pointerId)
+        /// <summary>
+        /// 时间轴手势捕获指针时必须捕获 <see cref="rootVisualElement"/>，不能捕获刻度尺/画布等子元素：
+        /// UI Toolkit 在存在指针捕获时只把后续 PointerMove / PointerUp 派发给捕获元素本身（不冒泡到祖先），
+        /// 而时间轴的 move/up 处理器挂在窗口根上。捕获子元素会让拖动过程收不到 move（播放头不再跟随、预览不更新），
+        /// 也收不到 up（手势标志永不释放，捕获长期霸占指针，整个窗口点不动，直到焦点切走重置）。
+        /// Capture the window root (not a child canvas): while a pointer is captured UI Toolkit dispatches
+        /// subsequent move/up only to the capturing element, and the timeline handlers live on the root.
+        /// </summary>
+        private void CaptureTimelinePointer(int pointerId)
         {
-            if (element != null && pointerId >= 0)
+            if (rootVisualElement != null && pointerId >= 0)
             {
-                PointerCaptureHelper.CapturePointer(element, pointerId);
+                PointerCaptureHelper.CapturePointer(rootVisualElement, pointerId);
             }
         }
 
-        private static void ReleasePointer(VisualElement element, int pointerId)
+        private void ReleaseTimelinePointer(int pointerId)
         {
-            if (element != null && pointerId >= 0 && PointerCaptureHelper.HasPointerCapture(element, pointerId))
+            if (rootVisualElement != null && pointerId >= 0 &&
+                PointerCaptureHelper.HasPointerCapture(rootVisualElement, pointerId))
             {
-                PointerCaptureHelper.ReleasePointer(element, pointerId);
+                // 主动释放时不要把手势当「被中断」取消：PointerCaptureOut 可能同步派发。
+                _releasingTimelinePointer = true;
+                try
+                {
+                    PointerCaptureHelper.ReleasePointer(rootVisualElement, pointerId);
+                }
+                finally
+                {
+                    _releasingTimelinePointer = false;
+                }
             }
         }
 
@@ -1113,7 +1177,7 @@ namespace PowerCellStudio.Editor.Act
                 _panPointerId = evt.pointerId;
                 _panStartPanel = panelPos;
                 _panStartScroll = _timelineScroll.scrollOffset;
-                CapturePointer(_timelineCanvas, evt.pointerId);
+                CaptureTimelinePointer(evt.pointerId);
                 ShowTimelineFeedback("平移中：拖动以移动时间轴（中键拖动）", false);
                 evt.StopPropagation();
                 return;
@@ -1183,7 +1247,7 @@ namespace PowerCellStudio.Editor.Act
                     _selectionAnchor = reference;
                 }
 
-                CapturePointer(_timelineCanvas, evt.pointerId);
+                CaptureTimelinePointer(evt.pointerId);
                 evt.StopPropagation();
                 return;
             }
@@ -1196,7 +1260,7 @@ namespace PowerCellStudio.Editor.Act
             _marqueePointerId = evt.pointerId;
             _marqueeStartCanvas = local;
             _marqueeAdditive = ctrl;
-            CapturePointer(_timelineCanvas, evt.pointerId);
+            CaptureTimelinePointer(evt.pointerId);
             evt.StopPropagation();
         }
 
@@ -1253,8 +1317,7 @@ namespace PowerCellStudio.Editor.Act
             {
                 ScrubToPanelPoint(panelPos);
                 _scrubActive = false;
-                ReleasePointer(_rulerCanvas, _scrubPointerId);
-                ReleasePointer(_timelineCanvas, _scrubPointerId);
+                ReleaseTimelinePointer(_scrubPointerId);
                 _scrubPointerId = -1;
                 ShowTimelineFeedback("播放头 " + _playheadTime.ToString("0.00", CultureInfo.InvariantCulture) + " s", false);
                 return;
@@ -1263,7 +1326,7 @@ namespace PowerCellStudio.Editor.Act
             if (_panActive)
             {
                 _panActive = false;
-                ReleasePointer(_timelineCanvas, _panPointerId);
+                ReleaseTimelinePointer(_panPointerId);
                 _panPointerId = -1;
                 ShowTimelineFeedback("已平移时间轴（横向滚动 " + Mathf.RoundToInt(_timelineScroll.scrollOffset.x) + " px）", false);
                 return;
@@ -1315,7 +1378,7 @@ namespace PowerCellStudio.Editor.Act
             _marqueePointerDown = false;
             _marqueeActive = false;
             _marqueeAdditive = false;
-            ReleasePointer(_timelineCanvas, _marqueePointerId);
+            ReleaseTimelinePointer(_marqueePointerId);
             _marqueePointerId = -1;
             _timelineCanvas.Marquee = null;
 
@@ -1573,7 +1636,7 @@ namespace PowerCellStudio.Editor.Act
         private void EndNodeDragState(int pointerId = -1)
         {
             var id = pointerId >= 0 ? pointerId : _nodeDragPointerId;
-            ReleasePointer(_timelineCanvas, id);
+            ReleaseTimelinePointer(id);
             if (_nodeDragPointerDown || _nodeDragStarted)
             {
                 _nodeDragPointerDown = false;
@@ -1624,11 +1687,10 @@ namespace PowerCellStudio.Editor.Act
         private bool CancelTimelineGesture()
         {
             var wasActive = IsTimelineGestureBusy();
-            ReleasePointer(_timelineCanvas, _scrubPointerId);
-            ReleasePointer(_rulerCanvas, _scrubPointerId);
-            ReleasePointer(_timelineCanvas, _panPointerId);
-            ReleasePointer(_timelineCanvas, _marqueePointerId);
-            ReleasePointer(_timelineCanvas, _nodeDragPointerId);
+            ReleaseTimelinePointer(_scrubPointerId);
+            ReleaseTimelinePointer(_panPointerId);
+            ReleaseTimelinePointer(_marqueePointerId);
+            ReleaseTimelinePointer(_nodeDragPointerId);
             _scrubActive = false;
             _scrubPointerId = -1;
             _panActive = false;

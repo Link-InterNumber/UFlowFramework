@@ -1,21 +1,19 @@
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using PowerCellStudio.Editor.Act;
-using UnityEditor;
 using UnityEngine;
 
 namespace PowerCellStudio.Tests
 {
     /// <summary>
-    /// 08「音频 / 音效」节点 EditMode 接缝：
+    /// 08「音频 / 音效」节点 EditMode 接缝（真实工程 AudioClip 资产 + AssetUtils.SpawnLoader 的池化 EditorFallbackLoader）：
     ///  - 发现与默认值（[ActNode("音频","音效", PlayModeOnly=true)]、AssetPath&lt;AudioClip&gt; clip、volume=1、loop=false）；
     ///  - 结构校验：空/空白/null 路径 → Error；volume 有限越界 → Warning（播放时钳制）、NaN → Error；不要求目标有 AudioSource；
     ///    音效节点允许跨轨道重叠，不占动画/Transform 通道；
-    ///  - 资源准备：走 ActPlayback/Runner + IAssetLoader 注入；全部就绪才 Playing；失败带节点/路径定位且不挂起；
-    ///    Stop/重播/迟到回调安全；已接受地址只 Release 一次；同址共享 + 同步完成 loader 时所有 waiter 立即结算（07 §A 教训）；
+    ///  - 资源准备：走 ActPlayback/Runner + 真实 Assets/... 路径同步加载；失败带节点/路径定位且只禁用该节点、不挂起；
+    ///    Stop/重播释放并重新加载；已接受地址只 Release 一次；同址共享只加载/归还一次且所有 waiter 立即结算（07 §A 教训）；
     ///  - EditMode 门控：Application.isPlaying=false 时即使进入区间也不创建 AudioSource、不播放（DiagnosticPlaysStarted=0）。
     /// PlayMode 的真实播放（isPlaying/volume/loop/停止/清理）见 UFlow.Tests.PlayMode。
     /// </summary>
@@ -104,7 +102,7 @@ namespace PowerCellStudio.Tests
         [TestCase(1f, 0)]
         public void Validation_VolumeOutOfRange_IsWarning_NotError(float volume, int expectedWarnings)
         {
-            var node = Audio("a", "clipA.wav", 0f, 1f, volume, loop: true);
+            var node = Audio("a", ExistingClipPath, 0f, 1f, volume, loop: true);
             AddTrack(node);
             var problems = ActValidator.Validate(Asset);
             Assert.That(problems.FindAll(p => p.IsError), Is.Empty, Describe(problems));
@@ -120,7 +118,7 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Validation_NaNVolume_IsError_AndMissingAudioSourceIsNotAnError()
         {
-            var node = Audio("a", "clipA.wav", 0f, 1f, float.NaN);
+            var node = Audio("a", ExistingClipPath, 0f, 1f, float.NaN);
             AddTrack(node);
             var problems = ActValidator.Validate(Asset, Target);
             Assert.That(problems.FindAll(p => p.IsError).Count, Is.EqualTo(1), Describe(problems));
@@ -136,13 +134,13 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Validation_AudioNodesMayOverlap_AndDoNotConflictWithAnimationOrVfx()
         {
-            var audioA = Audio("a", "a.wav", 0f, 2f);
-            var audioB = Audio("b", "b.wav", 0.5f, 2f);
-            var vfx = Vfx("v", "fx.prefab", 0f, 2f);
+            var audioA = Audio("a", ExistingClipPath, 0f, 2f);
+            var audioB = Audio("b", ExistingClipPath, 0.5f, 2f);
+            var vfx = Vfx("v", MissingVfxAssetPath, 0f, 2f);
             var anim = new ActAnimationNode
             {
                 id = "anim",
-                clip = new AssetPath<AnimationClip> { assetPath = "clip.anim" },
+                clip = new AssetPath<AnimationClip> { assetPath = "Assets/Res/empty.anim" },
                 start = 0f,
                 length = 2f
             };
@@ -161,28 +159,21 @@ namespace PowerCellStudio.Tests
         // ---------------------------------------------------------------- 资源准备 / 失败 / 取消
 
         [Test]
-        public void Play_GatesOnLoad_EditModeNeverPlays_AndReleasesOnce()
+        public void Play_RealClip_InEditModeNeverPlays_AndReleasesOnce()
         {
-            var clip = NewClip(1.0f, "Act08_AudioA");
-            var node = Audio("a", "audio/a.wav", 0f, 1f, volume: 0.5f, loop: true);
+            var node = Audio("a", ExistingClipPath, 0f, 1f, volume: 0.5f, loop: true);
             AddTrack(node);
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
-            Assert.That(Loader.Loads[0].AssetType, Is.EqualTo(typeof(AudioClip)), "音效节点必须按 AudioClip 类型加载。");
-            Assert.That(Loader.Loads[0].Address, Is.EqualTo("audio/a.wav"));
-            Assert.That(Loader.PendingCount, Is.EqualTo(1));
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
-            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null, "资源未就绪不得进入区间、不得创建播放器。");
-
-            Runner.Tick(0.5f);
-            Assert.That(Runner.CurrentTime, Is.Zero, "Preparing 期间 Tick 不推进时间。");
-            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "EditorFallbackLoader 同步加载真实 AudioClip；Play 返回时已就绪。");
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }), "音效节点按 AudioClip 类型加载真实工程路径。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.Zero);
+            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null, "资源就绪后 EditMode 也不得创建播放器。");
             Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.Zero);
-
-            Loader.Loads[0].Complete(clip);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ActAudioNode.DiagnosticActivePlaybacks, Is.Zero);
+            Assert.That(Target.GetComponent<AudioSource>(), Is.Null);
 
             Runner.Tick(0f); // 进入 [0,1)：EditMode 只校验不播放
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null, "EditMode 下音效不得创建 AudioSource 或播放。");
@@ -193,12 +184,12 @@ namespace PowerCellStudio.Tests
             Runner.Tick(0.4f);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }), "会话进行中地址仍处于已加载状态。");
 
             Runner.Tick(0.6f); // t=1.0 → 自然结束
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(Runner.CurrentTime, Is.EqualTo(1f).Within(1e-4f), "自然播完后 CurrentTime 停在 Duration；Stop 才归零。");
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "audio/a.wav" }), "会话结束只 Release 已接受地址一次。");
-            Assert.That(Loader.ReleaseSuccesses.Count, Is.EqualTo(1));
+            Assert.That(LoadedAddresses(), Is.Empty, "会话结束释放后加载器不再持有该地址。");
             Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
             Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1));
             Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.Zero);
@@ -209,94 +200,124 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void Play_LoadFailure_IsLocatedError_DoesNotHang_AndDoesNotRelease()
+        public void Play_LoadFailure_DisablesOnlyThatNode_WithLocatedNodeError_DoesNotHang_AndDoesNotRelease()
         {
-            AddTrack(Audio("a", "audio/missing.wav", 0f, 1f));
+            AddTrack(Audio("bad", MissingAudioAssetPath, 0f, 1f));
+            AddTrack(Audio("good", ExistingClipPath, 0f, 1f));
             var failed = 0;
+            var completed = 0;
+            var started = 0;
             Runner.Failed += _ => failed++;
+            Runner.Completed += _ => completed++;
+            Runner.Started += _ => started++;
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Loader.Loads[0].Fail();
-
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "单节点加载失败只禁用该节点；其余节点照常就绪并开始，既不挂起也不进入 Error。");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
             var errors = Runner.Problems.FindAll(p => p.IsError);
             Assert.That(errors.Count, Is.EqualTo(1), Describe(Runner.Problems));
-            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain("audio/missing.wav"));
+            Assert.That(errors[0].Scope, Is.EqualTo(ActProblemScope.Node));
+            Assert.That(errors[0].BlocksPlayback, Is.False);
+            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain(MissingAudioAssetPath));
             Assert.That(errors[0].TrackIndex, Is.Zero);
             Assert.That(errors[0].NodeIndex, Is.Zero);
-            Assert.That(errors[0].NodeId, Is.EqualTo("a"));
-            Assert.That(Runner.LastError, Does.Contain("音效加载失败"));
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "失败地址从未被受理，不 Release。");
+            Assert.That(errors[0].NodeId, Is.EqualTo("bad"));
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }),
+                "只接受好节点的地址；失败地址从未受理、不在已加载集合。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.Zero);
+            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+            Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.Zero);
+
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(LoadedAddresses(), Is.Empty);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1),
+                "只归还已接受的好地址一次；失败地址从未被受理，不产生 Release。");
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
             Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.Zero);
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1));
         }
 
         [Test]
-        public void Play_NullClip_IsLocatedError_AndLoaderException_IsLocatedError()
+        public void Play_WrongAssetType_DisablesOnlyThatNode_WithLocatedNodeError()
         {
-            AddTrack(Audio("a", "audio/null.wav", 0f, 1f));
-            Assert.That(Runner.Play(Asset), Is.True);
-            Loader.Loads[0].Complete(null);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            // 路径真实存在且可加载，但不是 AudioClip：验证节点按 AudioClip 类型加载，类型不符时只禁用该节点。
+            var prefabPath = CreateVfxPrefabAsset("Act08_AudioWrongType.prefab", new ParticleSpec(1f));
+            AddTrack(Audio("a", prefabPath, 0f, 1f));
+            var failed = 0;
+            var completed = 0;
+            var started = 0;
+            Runner.Failed += _ => failed++;
+            Runner.Completed += _ => completed++;
+            Runner.Started += _ => started++;
+
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "类型不匹配的加载失败只禁用该节点。");
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
             var errors = Runner.Problems.FindAll(p => p.IsError);
             Assert.That(errors.Count, Is.EqualTo(1), Describe(Runner.Problems));
-            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain("audio/null.wav").And.Contain("空资源"));
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "空资源不算已接受，不 Release。");
-
-            Runner.Stop();
-            Loader.Loads.Clear();
-            Loader.ThrowOnLoad = new InvalidOperationException("audio loader boom");
-            Assert.That(Runner.Play(Asset), Is.False, "加载器同步抛异常 → 准备失败，Play 返回 false。");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            errors = Runner.Problems.FindAll(p => p.IsError);
-            Assert.That(errors.Count, Is.EqualTo(1), Describe(Runner.Problems));
-            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain("audio loader boom").And.Contain("audio/null.wav"));
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
+            Assert.That(errors[0].Scope, Is.EqualTo(ActProblemScope.Node));
+            Assert.That(errors[0].BlocksPlayback, Is.False);
+            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain(prefabPath));
+            Assert.That(errors[0].TrackIndex, Is.Zero);
+            Assert.That(errors[0].NodeIndex, Is.Zero);
+            Assert.That(errors[0].NodeId, Is.EqualTo("a"));
+            Assert.That(LoadedAddresses(), Is.Empty, "类型不匹配的加载从未被受理。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.Zero);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.Zero);
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "全坏会话仍按 Duration 安全播完。");
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+            Assert.That(ActAudioNode.DiagnosticPlaysStarted, Is.Zero);
         }
 
         [Test]
-        public void Play_StopDuringPreparing_IgnoresLateCallbacks_AndReplayUsesFreshSession()
+        public void Play_StopImmediately_ReleasesOnce_AndReplayLoadsFreshSession()
         {
-            var clipA = NewClip(1f, "Act08_LateA");
-            var clipB = NewClip(1f, "Act08_LateB");
-            AddTrack(Audio("a", "audio/a.wav", 0f, 1f));
+            AddTrack(Audio("a", ExistingClipPath, 0f, 1f));
             var states = new List<ActRunnerState>();
             Runner.StateChanged += r => states.Add(r.State);
 
-            Assert.That(Runner.Play(Asset), Is.True);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            var firstSessionLoad = Loader.Loads[0];
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }));
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
+
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "未完成的请求不 Release（由归还加载器一方清理）。");
-
-            firstSessionLoad.Complete(clipA); // 迟到成功
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "旧会话迟到成功不得把已停止的会话变成 Playing。");
-            Assert.That(Runner.Problems.FindAll(p => p.IsError), Is.Empty, "旧会话迟到回调不得写入问题。");
-            firstSessionLoad.Fail(); // 已完成的请求再失败是 no-op
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "旧会话迟到成功不触碰已归还/复用的加载器。");
+            Assert.That(Runner.CurrentTime, Is.Zero);
+            Assert.That(LoadedAddresses(), Is.Empty, "尚未进入任何区间的会话停止也必须释放已接受地址。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "已接受地址恰好归还一次。");
+            Runner.Stop();
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "重复 Stop 幂等，不重复归还。");
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
 
-            // 重播：新会话重新加载（不缓存旧结果），并用自己的结果完成。
-            Assert.That(Runner.Play(Asset), Is.True);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2), "新会话重新向加载器请求。");
-            Loader.Loads[1].Complete(clipB);
+            // 重播：新会话重新加载（不缓存旧结果），并在新会话结束时再次归还。
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }), "重播重新从加载器取得地址。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(2), "新会话重新向加载器请求。");
             Runner.Tick(0f);
             Runner.Tick(0.5f);
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "audio/a.wav" }), "新会话已接受地址恰好归还一次。");
-            Assert.That(Loader.ReleaseSuccesses.Count, Is.EqualTo(1));
+            Assert.That(LoadedAddresses(), Is.Empty);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(2), "新会话已接受地址恰好归还一次。");
             Assert.That(states, Does.Contain(ActRunnerState.Playing));
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
         }
@@ -304,16 +325,15 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Play_SharedAddress_SynchronousLoader_AllWaitersSettle_PlaysImmediately_AndReleasesOnce()
         {
-            var clip = NewClip(1f, "Act08_SharedSync");
-            UseSyncClip(clip);
-            var a = Audio("a", "audio/shared.wav", 0f, 0.5f, loop: true);
-            var b = Audio("b", "audio/shared.wav", 0.5f, 0.5f, loop: true);
+            var a = Audio("a", ExistingClipPath, 0f, 0.5f, loop: true);
+            var b = Audio("b", ExistingClipPath, 0.5f, 0.5f, loop: true);
             AddTrack(a, b);
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
                 "同址共享 + 同步完成 loader：第二个 waiter 必须立即结算，不能永久停在 Preparing。");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1), "同一地址只加载一次。");
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }), "同一地址只加载一次并只登记一个已加载键。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1), "同一地址只向加载器受理一次。");
 
             Runner.Tick(0.25f);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
@@ -321,9 +341,10 @@ namespace PowerCellStudio.Tests
             Runner.Tick(0.25f); // 交接 t=0.5
             Runner.Tick(0.25f);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }), "会话进行中共享地址仍只加载一次。");
             Runner.Tick(0.25f); // t=1.0 自然结束
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "audio/shared.wav" }), "共享地址只在会话结束时 Release 一次。");
+            Assert.That(LoadedAddresses(), Is.Empty, "共享地址只在会话结束时释放一次。");
             Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
             Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1));
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
@@ -333,16 +354,15 @@ namespace PowerCellStudio.Tests
         [Test]
         public void Playback_DirectKernel_SharedSyncAddress_ActiveSetHandsOff_BetweenAdjacentNodes()
         {
-            var clip = NewClip(1f, "Act08_KernelShared");
-            UseSyncClip(clip);
-            AddTrack(Audio("a", "audio/same.wav", 0f, 0.5f), Audio("b", "audio/same.wav", 0.5f, 0.5f));
+            AddTrack(Audio("a", ExistingClipPath, 0f, 0.5f), Audio("b", ExistingClipPath, 0.5f, 0.5f));
 
             var playback = ActPlayback.Compile(Asset, Target, Runner, Loader);
             Assert.That(playback.HasErrors, Is.False, Describe(playback.Problems));
             var completed = playback.Prepare(null);
             Assert.That(completed, Is.True, "同步 loader 下同址两个 waiter 都必须同步结算。");
             Assert.That(playback.IsPrepared, Is.True, Describe(playback.Problems));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }));
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
             Assert.That(playback.IsNodeActive(0), Is.False);
 
             playback.Advance(0.25f);
@@ -354,109 +374,144 @@ namespace PowerCellStudio.Tests
             playback.Advance(0.5f); // t=1.0 结束
             Assert.That(playback.ActiveCount, Is.Zero);
             Assert.That(playback.HasErrors, Is.False, Describe(playback.Problems));
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "直接内核模式须 Dispose 才释放会话资源（与 Runner 自然结束的 Dispose 一致）。");
+            Assert.That(LoadedAddresses(), Is.EqualTo(new[] { ExistingClipPath }),
+                "直接内核模式须 Dispose 才释放会话资源（与 Runner 自然结束的 Dispose 一致）。");
             playback.Dispose();
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { "audio/same.wav" }), "会话 Dispose 对共享地址只 Release 一次。");
+            Assert.That(LoadedAddresses(), Is.Empty, "会话 Dispose 对共享地址只 Release 一次。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1));
             playback.Dispose();
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "Dispose 幂等，不重复 Release。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "Dispose 幂等，不重复 Release。");
         }
 
         [Test]
-        public void Play_SharedAddress_SyncFailingLoader_TwoNodes_ReportsLocatedError_DoesNotHang_NoRelease()
+        public void Play_SharedAddress_SyncFailingLoader_TwoNodes_DisablesBothWithLocatedErrors_DoesNotHang_NoRelease()
         {
-            Loader.AutoFail = true;
-            AddTrack(Audio("a", "audio/bad.wav", 0f, 0.5f));
-            AddTrack(Audio("b", "audio/bad.wav", 0f, 0.5f));
+            AddTrack(Audio("a", MissingAudioAssetPath, 0f, 0.5f));
+            AddTrack(Audio("b", MissingAudioAssetPath, 0f, 0.5f));
             var failed = 0;
+            var started = 0;
             Runner.Failed += _ => failed++;
+            Runner.Started += _ => started++;
 
-            var started = Runner.Play(Asset);
-            Assert.That(started, Is.False, "同步失败：Play 返回 false，不挂起。");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
+            var played = Runner.Play(Asset);
+            Assert.That(played, Is.True, "同步失败只禁用坏节点；Play 仍成功，不挂起。");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
             var errors = Runner.Problems.FindAll(p => p.IsError);
-            Assert.That(errors.Count, Is.EqualTo(1), "只有第一个失败节点报告阻塞 Error：" + Describe(Runner.Problems));
-            Assert.That(errors[0].Message, Does.Contain("音效加载失败").And.Contain("audio/bad.wav"));
-            Assert.That(errors[0].NodeId, Is.EqualTo("a"));
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
+            Assert.That(errors.Count, Is.EqualTo(2), "共享地址的两个 waiter 都应报告节点局部 Error：" + Describe(Runner.Problems));
+            Assert.That(errors.All(p => p.Scope == ActProblemScope.Node && !p.BlocksPlayback), Is.True, Describe(Runner.Problems));
+            Assert.That(errors.FindAll(p => p.Message.Contains("音效加载失败") && p.Message.Contains(MissingAudioAssetPath)).Count,
+                Is.EqualTo(2), Describe(Runner.Problems));
+            Assert.That(errors.FindAll(p => p.NodeId == "a" && p.TrackIndex == 0 && p.NodeIndex == 0).Count, Is.EqualTo(1));
+            Assert.That(errors.FindAll(p => p.NodeId == "b" && p.TrackIndex == 1 && p.NodeIndex == 0).Count, Is.EqualTo(1));
+            Assert.That(LoadedAddresses(), Is.Empty, "失败地址从未被受理。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.Zero);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.Zero);
+            Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
+
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "全坏会话仍按 Duration 安全播完。");
+            Assert.That(failed, Is.Zero);
+            Assert.That(LoadedAddresses(), Is.Empty);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.Zero, "失败地址未受理，不产生 Release。");
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
         }
 
         [Test]
-        public void Play_OwnedLoaderFactory_IsCreatedPerSession_AndReturnedOnceOnStopAndCompletion()
+        public void Play_RunnerOwnedLoader_IsSpawnedFromFrameworkPool_AndReturnedOnStopAndCompletion()
         {
             Runner.SetAssetLoader(null);
-            var created = new List<RecordingMediaAssetLoader>();
-            var released = new List<RecordingMediaAssetLoader>();
-            Runner.SetLoaderFactory(() =>
-            {
-                var loader = new RecordingMediaAssetLoader
-                {
-                    index = 9900 + created.Count,
-                    AutoComplete = true,
-                    DefaultClip = DefaultClip
-                };
-                created.Add(loader);
-                return loader;
-            }, loader => released.Add((RecordingMediaAssetLoader)loader));
-            AddTrack(Audio("a", "audio/a.wav", 0f, 1f));
+            AddTrack(Audio("a", ExistingClipPath, 0f, 1f));
+            Assert.That(Runner.AssetLoader, Is.Null, "清空注入后、尚未 Play 时没有加载器。");
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "同步 loader 下立即 Playing。");
-            Assert.That(created.Count, Is.EqualTo(1));
-            Assert.That(released, Is.Empty, "会话进行中不归还加载器。");
+            var firstOwned = Runner.AssetLoader;
+            Assert.That(firstOwned, Is.Not.Null, "Runner 通过 AssetUtils.SpawnLoader 自行取得加载器。");
+            Assert.That(firstOwned, Is.Not.SameAs(Loader), "清空注入后不再借用测试基类加载器。");
+            Assert.That(firstOwned.spawned, Is.True);
+            Assert.That(LoadedAddressesOf(firstOwned), Is.EqualTo(new[] { ExistingClipPath }));
+            Assert.That(LoadedAddresses(), Is.Empty, "基类注入的加载器未被触碰。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(1));
             Runner.Tick(0.25f);
             Runner.Stop();
-            Assert.That(released.Count, Is.EqualTo(1), "Stop 归还自有加载器恰好一次。");
-            Assert.That(created[0].ReleaseCalls, Is.EqualTo(new[] { "audio/a.wav" }), "已接受地址在会话释放时 Release 一次。");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(Runner.AssetLoader, Is.Null, "Stop 归还 Runner 自有加载器。");
+            Assert.That(firstOwned.spawned, Is.False, "归还后加载器回到池中（Deinit）。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "已接受地址在会话释放时 Release 一次。");
             Runner.Stop();
-            Assert.That(released.Count, Is.EqualTo(1), "重复 Stop 不重复归还。");
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(1), "重复 Stop 不重复归还/释放。");
 
-            Assert.That(Runner.Play(Asset), Is.True);
-            Assert.That(created.Count, Is.EqualTo(2), "新会话创建新的自有加载器。");
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            var secondOwned = Runner.AssetLoader;
+            Assert.That(secondOwned, Is.Not.Null, "新会话重新从框架池取得自有加载器。");
+            Assert.That(secondOwned.spawned, Is.True, "池化加载器复用时已重新 Init。");
+            Assert.That(LoadedAddressesOf(secondOwned), Is.EqualTo(new[] { ExistingClipPath }));
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.EqualTo(2));
             Runner.Tick(0f);
             Runner.Tick(0.5f);
             Runner.Tick(0.6f); // 自然结束
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(released.Count, Is.EqualTo(2), "自然结束归还第二个加载器一次。");
-            Assert.That(created[1].ReleaseCalls, Is.EqualTo(new[] { "audio/a.wav" }));
+            Assert.That(Runner.AssetLoader, Is.Null, "自然结束归还自有加载器。");
+            Assert.That(secondOwned.spawned, Is.False);
+            Assert.That(ActAudioNode.DiagnosticReleases, Is.EqualTo(2));
+            Assert.That(LoadedAddresses(), Is.Empty);
             Assert.That(Target.GetComponentInChildren<AudioSource>(true), Is.Null);
         }
 
         [Test]
-        public void Compile_InvalidConfiguration_ReportsLocatedErrors_WithoutHanging()
+        public void Compile_InvalidConfiguration_DisablesOnlyTheInvalidNode_WithLocatedErrors_WithoutHanging()
         {
-            // 空路径：校验阶段即 Error（不会进入加载）。
+            // 空路径：校验阶段即节点局部 Error（不会进入加载）；只禁用该节点，播放仍成功。
             AddTrack(Audio("empty", "   ", 0f, 1f));
-            Assert.That(Runner.Play(Asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Loader.Loads.Count, Is.Zero, "空路径不会发起加载。");
-            Assert.That(Runner.Problems.FindAll(p => p.IsError).Count, Is.EqualTo(1), Describe(Runner.Problems));
-            Assert.That(Runner.Problems[0].NodeId, Is.EqualTo("empty"));
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(LoadedAddresses(), Is.Empty, "空路径不会发起加载。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.Zero);
+            var emptyErrors = Runner.Problems.FindAll(p => p.IsError);
+            Assert.That(emptyErrors.Count, Is.EqualTo(1), Describe(Runner.Problems));
+            Assert.That(emptyErrors[0].NodeId, Is.EqualTo("empty"));
+            Assert.That(emptyErrors[0].Scope, Is.EqualTo(ActProblemScope.Node));
+            Assert.That(emptyErrors[0].BlocksPlayback, Is.False);
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
 
-            // NaN volume：编译期 Error。
+            // NaN volume：编译期节点局部 Error，只禁用该节点。
             Asset.tracks.Clear();
-            AddTrack(Audio("nan", "audio/a.wav", 0f, 1f, float.NaN));
-            Assert.That(Runner.Play(Asset), Is.False);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Loader.Loads.Count, Is.Zero);
-            Assert.That(Runner.Problems.FindAll(p => p.IsError).Any(p => p.Message.Contains("NaN")), Is.True, Describe(Runner.Problems));
+            AddTrack(Audio("nan", ExistingClipPath, 0f, 1f, float.NaN));
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(LoadedAddresses(), Is.Empty, "NaN volume 节点在加载前被禁用，不会加载真实路径。");
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.Zero);
+            Assert.That(Runner.Problems.FindAll(p => p.IsError).Any(p => p.Message.Contains("NaN") &&
+                                                                        p.Scope == ActProblemScope.Node && !p.BlocksPlayback), Is.True,
+                Describe(Runner.Problems));
+            Runner.Stop();
 
-            // 无加载器：编译期 Error。
+            // 无加载器：编译期节点局部 Error（只禁用该节点，HasBlockingErrors 为 false）。
             Asset.tracks.Clear();
-            AddTrack(Audio("noloader", "audio/a.wav", 0f, 1f));
+            AddTrack(Audio("noloader", ExistingClipPath, 0f, 1f));
             var playback = ActPlayback.Compile(Asset, Target, null, null);
             Assert.That(playback.HasErrors, Is.True);
-            Assert.That(playback.Problems.FindAll(p => p.IsError).Any(p => p.Message.Contains("没有可用的资源加载器")), Is.True,
+            Assert.That(playback.HasBlockingErrors, Is.False);
+            Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
+            Assert.That(playback.Problems.FindAll(p => p.IsError).Any(p => p.Message.Contains("没有可用的资源加载器") &&
+                                                                        p.Scope == ActProblemScope.Node), Is.True,
                 Describe(playback.Problems));
             playback.Dispose();
 
-            // 无目标：编译期 Error。
+            // 无目标：全局错误（Act 范围）仍阻塞。
             playback = ActPlayback.Compile(Asset, null, null, Loader);
             Assert.That(playback.HasErrors, Is.True);
+            Assert.That(playback.HasBlockingErrors, Is.True);
             Assert.That(playback.Problems.Any(p => p.Message.Contains("没有目标 GameObject")), Is.True, Describe(playback.Problems));
             playback.Dispose();
-            Assert.That(Loader.Loads.Count, Is.Zero);
+            Assert.That(LoadedAddresses(), Is.Empty);
+            Assert.That(ActAudioNode.DiagnosticLoads, Is.Zero);
         }
     }
 }

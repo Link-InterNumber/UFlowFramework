@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using PowerCellStudio.Act;
 using UnityEngine;
@@ -73,6 +72,11 @@ namespace PowerCellStudio.Tests
         public bool throwOnCreate;
         public bool returnNullRuntime;
         public bool throwOnPrepare;
+        public bool throwOnRoundReset;
+        public bool throwOnFixedStep;
+        public bool throwOnDispose;
+        public string validateError;
+        public string createError;
         public string warningText;
 
         [NonSerialized] public int CreateRuntimeCalls;
@@ -88,6 +92,11 @@ namespace PowerCellStudio.Tests
                 throw new InvalidOperationException("probe create boom");
             }
 
+            if (!string.IsNullOrEmpty(createError))
+            {
+                context.Error(createError);
+            }
+
             if (returnNullRuntime)
             {
                 return null;
@@ -99,6 +108,11 @@ namespace PowerCellStudio.Tests
 
         public override void Validate(ActNodeValidationContext context)
         {
+            if (!string.IsNullOrEmpty(validateError))
+            {
+                context.Error(validateError);
+            }
+
             if (!string.IsNullOrEmpty(warningText))
             {
                 context.Warning(warningText);
@@ -232,18 +246,30 @@ namespace PowerCellStudio.Tests
             FixedStepCalls++;
             FixedStepTotal += fixedDeltaTime;
             Log("fixed", fixedDeltaTime);
+            if (_node.throwOnFixedStep)
+            {
+                throw new InvalidOperationException("probe fixed boom");
+            }
         }
 
         public override void OnRoundReset()
         {
             RoundResetCalls++;
             Log("reset", 0f);
+            if (_node.throwOnRoundReset)
+            {
+                throw new InvalidOperationException("probe reset boom");
+            }
         }
 
         public override void Dispose()
         {
             DisposeCalls++;
             Log("dispose", 0f);
+            if (_node.throwOnDispose)
+            {
+                throw new InvalidOperationException("probe dispose boom");
+            }
         }
     }
 
@@ -426,79 +452,6 @@ namespace PowerCellStudio.Tests
             PassLog.Add(_tag + ":dispose");
             ProbeLog.Add(_tag, "pdispose", Now, 0f);
         }
-    }
-
-    /// <summary>
-    /// 可控 fake 加载器：记录创建/归还/加载调用，供 Runner 的加载器所有权与注入接缝测试使用。
-    /// Controllable fake loader for runner loader-ownership and injection-seam tests.
-    /// </summary>
-    public sealed class ControlledAssetLoader : IAssetLoader
-    {
-        public int index { get; set; } = 9100;
-        public bool spawned { get; private set; }
-        public string tag { get; set; }
-        public int InitCalls { get; private set; }
-        public int DeinitCalls { get; private set; }
-        public int ReleaseCalls { get; private set; }
-        public int LoadCalls { get; private set; }
-        public readonly List<string> LoadedAddresses = new List<string>();
-
-        public void Init()
-        {
-            spawned = true;
-            InitCalls++;
-        }
-
-        public void Deinit()
-        {
-            spawned = false;
-            DeinitCalls++;
-        }
-
-        public bool Release(string address)
-        {
-            ReleaseCalls++;
-            return true;
-        }
-
-        public bool IsLoading(string address) => false;
-
-        public bool IsAnyLoading() => false;
-
-        public void LoadAsync<T>(string address, OnLoadSuccess<T> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadCalls++;
-            LoadedAddresses.Add(address);
-        }
-
-#if !UNITY_WEBGL
-        public Task<T> LoadTask<T>(string address) where T : UnityEngine.Object => Task.FromResult<T>(null);
-#endif
-
-        public LoaderYieldInstruction<T> LoadAsYieldInstruction<T>(string address) where T : UnityEngine.Object => null;
-
-        public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            LoadCalls++;
-        }
-
-        public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess,
-            OnLoadFailed onFail = null)
-        {
-            LoadCalls++;
-        }
-
-        public void LoadAllAsync<T>(string label, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail = null)
-            where T : UnityEngine.Object
-        {
-            LoadCalls++;
-        }
-
-#if UNITY_EDITOR
-        public IEnumerable<string> GetAllLoadedAssets() => Array.Empty<string>();
-#endif
     }
 
     /// <summary>性能基准用目标组件：预分配数值通道缓冲，供零分配写入探针与通道 pass 使用。</summary>

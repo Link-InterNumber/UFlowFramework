@@ -1,5 +1,4 @@
 using System;
-using UnityEngine.Serialization;
 using Object = UnityEngine.Object;
 
 namespace PowerCellStudio

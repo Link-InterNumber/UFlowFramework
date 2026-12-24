@@ -45,6 +45,7 @@ namespace PowerCellStudio.Editor.Act
         private bool _previewSuspendedForPlay;
         private bool _previewRestorePending;
         private bool _previewRefreshing;
+        private int _syncedPreviewProblemHash = int.MinValue;
 
         // ------------------------------------------------------------------ 生命周期接线
 
@@ -259,6 +260,15 @@ namespace PowerCellStudio.Editor.Act
             try
             {
                 SyncPlayheadFromPreview();
+                var problemHash = ComputePreviewProblemHash(_preview);
+                if (problemHash != _syncedPreviewProblemHash)
+                {
+                    _syncedPreviewProblemHash = problemHash;
+                    // 预览会话新发现了问题（带目标校验 Error、资源加载失败、运行期被禁用节点）：合并到窗口校验列表，
+                    // 让时间轴红标、校验摘要与属性面板同步显示。
+                    RefreshValidation();
+                }
+
                 RefreshPreviewControls();
                 if (_preview.LogVersion != _syncedPreviewLogVersion)
                 {
@@ -274,6 +284,30 @@ namespace PowerCellStudio.Editor.Act
             {
                 _previewRefreshing = false;
             }
+        }
+
+        /// <summary>预览会话问题列表的廉价摘要：问题数量/定位/文案变化时哈希改变（不分配）。</summary>
+        private static int ComputePreviewProblemHash(ActPreviewController preview)
+        {
+            if (preview == null)
+            {
+                return 0;
+            }
+
+            var problems = preview.Problems;
+            var hash = 17;
+            hash = hash * 31 + problems.Count;
+            for (var i = 0; i < problems.Count; i++)
+            {
+                var problem = problems[i];
+                hash = hash * 31 + problem.TrackIndex;
+                hash = hash * 31 + problem.NodeIndex;
+                hash = hash * 31 + (int)problem.Scope;
+                hash = hash * 31 + (int)problem.Severity;
+                hash = hash * 31 + (problem.Message == null ? 0 : problem.Message.GetHashCode());
+            }
+
+            return hash;
         }
 
         private void OnPreviewTextureChanged()
@@ -983,23 +1017,34 @@ namespace PowerCellStudio.Editor.Act
             }
 
             var hasSource = preview.Source != null && preview.Clone != null;
+            var playDomainReady = playDomain && preview.PlayHost != null && preview.PlayHost.Succeeded;
             _previewRefreshCloneButton?.SetEnabled(!playDomain && !suspended && preview.Source != null);
             _previewClearTargetButton?.SetEnabled(!playDomain && !suspended && preview.Source != null);
             _previewLoopToggle?.SetEnabled(!playDomain && !suspended);
             _previewSpeedField?.SetEnabled(!playDomain && !suspended);
 
-            var playEnabled = !playDomain && !suspended && preview.CanPreview &&
-                              (preview.State == ActPreviewState.Idle || preview.State == ActPreviewState.Paused) &&
-                              preview.Asset != null && hasSource;
+            var playEnabled = !suspended && preview.Asset != null &&
+                              ((!playDomain && preview.CanPreview &&
+                                (preview.State == ActPreviewState.Idle || preview.State == ActPreviewState.Paused) && hasSource) ||
+                               (playDomainReady &&
+                                (preview.State == ActPreviewState.Paused || preview.State == ActPreviewState.Idle)));
             _previewPlayButton?.SetEnabled(playEnabled);
-            _previewPauseButton?.SetEnabled(!playDomain && !suspended && preview.State == ActPreviewState.Playing);
+            _previewPauseButton?.SetEnabled(!suspended && preview.State == ActPreviewState.Playing &&
+                                            (!playDomain || playDomainReady));
             _previewStopButton?.SetEnabled(!playDomain && !suspended && preview.Asset != null && (hasSource || preview.Time > 0f || preview.State != ActPreviewState.Idle));
 
             if (_previewPlayButton != null)
             {
-                _previewPlayButton.tooltip = playEnabled
-                    ? "播放/继续：空闲时从时间 0 开始；暂停时从当前时间继续。"
-                    : "无法播放：" + (gate ?? preview.LastActionMessage ?? "请先打开 Act 并选择预览目标。");
+                if (playEnabled)
+                {
+                    _previewPlayButton.tooltip = playDomainReady
+                        ? "Play 模式预览：暂停时从当前时间继续；播完后重新开始一轮（新克隆）。"
+                        : "播放/继续：空闲时从时间 0 开始；暂停时从当前时间继续。";
+                }
+                else
+                {
+                    _previewPlayButton.tooltip = "无法播放：" + (gate ?? preview.LastActionMessage ?? "请先打开 Act 并选择预览目标。");
+                }
             }
 
             if (_previewPlayModeButton != null)
@@ -1045,6 +1090,12 @@ namespace PowerCellStudio.Editor.Act
                 else if (preview.IsWaitingForPlayDomainStart)
                 {
                     status = "⏳ 正在进入 Play 模式隔离预览…";
+                    statusColor = WarningColor;
+                }
+                else if (preview.State == ActPreviewState.Paused)
+                {
+                    status = "⏸ Play 模式预览已暂停 · 时间 " + preview.Time.ToString("0.00", CultureInfo.InvariantCulture) +
+                             " s · 可拖动播放头擦洗，或点「▶ 播放」继续真实 Runner";
                     statusColor = WarningColor;
                 }
                 else if (preview.PlayCompleted || preview.State == ActPreviewState.Idle)

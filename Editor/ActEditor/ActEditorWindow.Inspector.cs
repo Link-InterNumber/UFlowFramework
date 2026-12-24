@@ -698,7 +698,10 @@ namespace PowerCellStudio.Editor.Act
                     continue;
                 }
 
-                var row = new Label((problem.IsError ? "✗ Error · " : "⚠ Warning · ") +
+                var severity = !problem.IsError
+                    ? "⚠ Warning · "
+                    : (problem.BlocksPlayback ? "✗ Error（阻止整条预览）· " : "✗ Error（预览时跳过该节点）· ");
+                var row = new Label(severity +
                                     (multi ? ActEditorValidation.FormatLocation(problem) + "：" : string.Empty) + problem.Message);
                 row.name = "ActInspectorMessage_" + i;
                 row.style.fontSize = 10.5f;

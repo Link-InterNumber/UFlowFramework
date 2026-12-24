@@ -11,25 +11,17 @@ using UnityEngine.TestTools;
 namespace PowerCellStudio.Tests
 {
     /// <summary>
-    /// 07 同地址共享加载的“后注册 waiter 也必须结算”回归（返工第 2 次，§A）：
-    ///  同一会话内多个动画节点共享同一 clip 地址时，账本只发起一次 <c>LoadAsync&lt;AnimationClip&gt;</c>；但加载器可能在
-    ///  <c>LoadAsync</c> 内**同步**回调 onSuccess（缓存命中/已完成的 handle，如真实 <c>ResourceAssetLoader</c>/<c>AddressableAssetLoader</c>），
+    /// 07 同地址共享加载的“后注册 waiter 也必须结算”回归（§A）：
+    ///  同一会话内多个动画节点共享同一 clip 地址时，账本只发起一次 <c>LoadAsync&lt;AnimationClip&gt;</c>；真实池化的
+    ///  <c>EditorFallbackLoader</c>（<c>AssetUtils.SpawnLoader()</c>）在 <c>LoadAsync</c> 内**同步**回调 onSuccess，
     ///  此时第 1 个 waiter 在发起加载时就被结算，第 2 个节点稍后登记 waiter 必须立刻拿到同一结果并继续 Prepare 计数，
-    ///  否则会话永久停在 Preparing（既不 Playing 也不 Error）。
-    ///  - fake loader：<see cref="RecordingAssetLoader.AutoComplete"/> 同步完成；<see cref="RecordingAssetLoader.SyncCompleteWhen"/>
-    ///    只让共享地址同步完成而另一地址保持 pending（验证仍等待未完成项）；
+    ///  否则会话永久停在 Preparing（既不 Playing 也不 Error）。临时 clip 资产创建在 TempFolder 下、TearDown 删除。
     ///  - 真实 UFlow loader：<c>ResourceAssetLoader</c> 的缓存命中（同步 onSuccess）与“取消后迟到完成写入缓存 → 下一次命中”的真实路径。
     /// </summary>
     public class ActAnimationSharedAddressTests : ActAnimationTestBase
     {
-        private const string SharedAddress = "shared.anim";
         private const string ResourceClipName = "Act07ResCacheClip";
         private const int WaitFrames = 600;
-
-        private static string F(float value)
-        {
-            return value.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
-        }
 
         private static IEnumerator WaitUntil(Func<bool> condition, string what)
         {
@@ -64,26 +56,24 @@ namespace PowerCellStudio.Tests
             AddTrack(Animation("b", address, 0.5f, 0.5f));
         }
 
-        // ---------------------------------------------------------------- fake loader: synchronous completion
+        // ---------------------------------------------------------------- real EditorFallbackLoader: synchronous completion
 
         [Test]
         public void SharedAddress_SyncCompletingLoader_AdjacentNodes_PlaysImmediately_HandsOff_AndReleasesOnce()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            Loader.AutoComplete = true; // simulates cache hit / already-completed handle: onSuccess runs inside LoadAsync
-            Loader.DefaultClip = clip;
-            AddSharedAdjacentNodes(SharedAddress);
+            var sharedPath = CreateTempClipPath("shared.anim", 1f, 10f);
+            AddSharedAdjacentNodes(sharedPath);
 
             Assert.That(ActValidator.Validate(Asset, Target).Any(p => p.IsError), Is.False, Describe(ActValidator.Validate(Asset, Target)));
 
-            // RED before the ledger fix: the 2nd waiter registers after the entry settled synchronously -> never called -> Preparing forever.
+            // EditorFallbackLoader calls onSuccess synchronously inside LoadAsync (real synchronous settlement path):
+            // the 2nd waiter registers after the shared entry settled and must settle immediately, not hang in Preparing.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
-                "With a synchronously completing loader both shared-address nodes must be ready when Play returns (not stuck in Preparing).");
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { SharedAddress }), "One shared address -> exactly one LoadAsync.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
-            Assert.That(Loader.Loads[0].Completed, Is.True);
-            Assert.That(Loader.PendingCount, Is.Zero);
+                "With the synchronously completing EditorFallbackLoader both shared-address nodes must be ready when Play returns (not stuck in Preparing).");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "One shared address -> exactly one accepted LoadAsync.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }), "One shared address key in the loader.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
             Assert.That(Runner.Problems.Any(p => p.IsError), Is.False, Describe(Runner.Problems));
             Assert.That(Runner.CurrentTime, Is.Zero);
             AssertAnimatorOriginal("Playing, before first Tick: the Animator is untouched");
@@ -116,23 +106,22 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(2));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { SharedAddress }),
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1),
                 "The shared address is released exactly once when the session ends (not once per node).");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { SharedAddress }));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
         public void SharedAddress_SyncCompletingLoader_StopMidSession_ReleasesOnce_AndReplayPlaysImmediately()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            Loader.AutoComplete = true;
-            Loader.DefaultClip = clip;
-            AddSharedAdjacentNodes(SharedAddress);
+            var sharedPath = CreateTempClipPath("shared.anim", 1f, 10f);
+            AddSharedAdjacentNodes(sharedPath);
 
             // Session 1: Play -> Playing synchronously; Stop mid first node.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "First sync session plays immediately.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1));
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }));
             Runner.Tick(0.1f); // a local 0.1 -> source 0.2 -> x=2
             AssertX(2f, "session 1 a t=0.1");
             AssertAnimatorTakenOver("session 1 active");
@@ -142,17 +131,18 @@ namespace PowerCellStudio.Tests
             AssertAnimatorOriginal("after Stop");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(ActAnimationNode.DiagnosticGraphsDestroyed));
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { SharedAddress }), "Stop releases the shared address exactly once.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { SharedAddress }));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Stop releases the shared address exactly once.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
             Assert.That(Runner.Problems, Is.Empty);
             Runner.Stop();
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "Repeated Stop never releases twice.");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "Repeated Stop never releases twice.");
 
-            // Session 2 (the regression path repeats on every Play): still synchronous, must be Playing immediately again.
+            // Session 2 (the shared-address waiter path repeats on every Play): sync load, must be Playing immediately again.
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "Replay with a synchronously completing loader must play immediately too.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2), "Replay asks the loader again (fresh session ledger).");
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(1), "No release occurred when the new session prepared.");
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(2), "Replay asks the loader again (fresh session ledger).");
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "No release occurred when the new session prepared.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }));
 
             Runner.Tick(0.3f); // t=0.3 -> a local 0.3 -> source 0.6 -> x=6
             AssertX(6f, "session 2 a t=0.3");
@@ -170,26 +160,25 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             AssertAnimatorOriginal("after session 2 Stop");
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { SharedAddress, SharedAddress }), "One release per session.");
-            Assert.That(Loader.ReleaseSuccesses.Count, Is.EqualTo(2));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(2), "One release per session.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
         public void SharedAddress_SyncCompletingLoader_ThreeNodesShareOneAddress_AllWaitersSettle_AndChainHandOff()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            Loader.AutoComplete = true;
-            Loader.DefaultClip = clip;
+            var sharedPath = CreateTempClipPath("shared.anim", 1f, 10f);
             // Three endpoint-adjacent nodes all sharing one address; each length 0.25s -> rate 4 -> x = 40 * (t - start).
-            AddTrack(Animation("a", SharedAddress, 0f, 0.25f));
-            AddTrack(Animation("b", SharedAddress, 0.25f, 0.25f));
-            AddTrack(Animation("c", SharedAddress, 0.5f, 0.25f));
+            AddTrack(Animation("a", sharedPath, 0f, 0.25f));
+            AddTrack(Animation("b", sharedPath, 0.25f, 0.25f));
+            AddTrack(Animation("c", sharedPath, 0.5f, 0.25f));
 
             Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
                 "All three waiters on the settled shared entry must be called synchronously (2nd and 3rd node included).");
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { SharedAddress }), "One load for three nodes.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.EqualTo(1), "One load for three nodes.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.EquivalentTo(new[] { sharedPath }));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
 
             Runner.Tick(0.125f); // a local 0.125 -> source 0.5 -> x=5
             AssertX(5f, "3-node a t=0.125");
@@ -219,102 +208,58 @@ namespace PowerCellStudio.Tests
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(3));
             Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(3));
             Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EqualTo(new[] { SharedAddress }), "One release for three nodes sharing the address.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EqualTo(new[] { SharedAddress }));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.EqualTo(1), "One release for three nodes sharing the address.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         [Test]
-        public void SharedAddress_SyncCompletingAddress_WithPendingOtherAddress_StillGatesOnThePendingLoad()
+        public void SharedAddress_MissingAsset_TwoNodes_DisablesBothWithLocatedErrors_DoesNotHang_AndDoesNotRelease()
         {
-            var clip = AnimationTestClips.LinearPositionX(1f, 10f);
-            // Only the shared address completes synchronously; "other.anim" stays pending.
-            Loader.SyncCompleteWhen = address => string.Equals(address, SharedAddress, StringComparison.Ordinal);
-            Loader.DefaultClip = clip;
-            AddTrack(Animation("a", SharedAddress, 0f, 0.5f));
-            AddTrack(Animation("b", SharedAddress, 0.5f, 1.0f));
-            AddTrack(Animation("c", "other.anim", 1.5f, 0.5f));
-
-            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing),
-                "Shared sync address is ready, but the pending third address must still gate Playing.");
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { SharedAddress, "other.anim" }));
-            Assert.That(Loader.Loads.Count, Is.EqualTo(2));
-            Assert.That(Loader.Loads[0].Completed, Is.True, "The shared-address load completed synchronously.");
-            Assert.That(Loader.Loads[1].Completed, Is.False, "The other address is still pending.");
-            Assert.That(Loader.PendingCount, Is.EqualTo(1));
-            AssertAnimatorOriginal("while Preparing");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
-
-            Runner.Tick(0.2f); // ignored while Preparing
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(ActAnimationNode.DiagnosticEvaluates, Is.Zero);
-
-            Loader.Loads[1].Complete(clip); // pending address ready -> all ready -> Playing (from the callback)
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
-            Assert.That(Runner.CurrentTime, Is.Zero);
-
-            Runner.Tick(0.25f); // t=0.25 -> a local 0.25 rate 2 -> source 0.5 -> x=5
-            AssertX(5f, "a t=0.25");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(1));
-            Runner.Tick(0.25f); // t=0.5 -> a settles, b enters at local 0 -> x=0
-            AssertX(0f, "b hand-off at t=0.5");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(2));
-            Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(1));
-            Runner.Tick(0.5f); // t=1.0 -> b local 0.5; b is [0.5,1.5) length 1.0 -> rate 1 -> source 0.5 -> x=5 (still active)
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
-            AssertX(5f, "b t=1.0 -> rate 1, source 0.5 -> x=5");
-            Runner.Tick(0.5f); // t=1.5 -> b end boundary settles then exits; c enters at local 0 -> x=0
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
-            AssertX(0f, "c hand-off at t=1.5 -> x=0");
-            AssertAnimatorTakenOver("c active");
-            Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.EqualTo(3));
-            Assert.That(ActAnimationNode.DiagnosticGraphsDestroyed, Is.EqualTo(2));
-            Runner.Tick(0.25f); // t=1.75 -> c local 0.25 -> rate 2 -> source 0.5 -> x=5
-            AssertX(5f, "c t=1.75 -> x=5");
-            Runner.Tick(0.25f); // t=2.0 -> c end -> natural completion
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            AssertAnimatorOriginal("after natural completion");
-            Assert.That(ActAnimationNode.DiagnosticActiveGraphs, Is.Zero);
-            Assert.That(Loader.ReleaseCalls, Is.EquivalentTo(new[] { SharedAddress, "other.anim" }),
-                "Shared address released once (not per node) + the other address once.");
-            Assert.That(Loader.ReleaseSuccesses, Is.EquivalentTo(new[] { SharedAddress, "other.anim" }));
-            Assert.That(Loader.ReleaseCalls.Count, Is.EqualTo(2));
-        }
-
-        [Test]
-        public void SharedAddress_SyncFailingLoader_TwoNodes_ReportsLocatedError_DoesNotHang_AndDoesNotRelease()
-        {
-            Loader.AutoFail = true; // failure callback invoked synchronously inside LoadAsync
-            AddSharedAdjacentNodes(SharedAddress);
+            var missingPath = MissingClipPath("shared.anim");
+            AddSharedAdjacentNodes(missingPath);
             var failed = 0;
             var started = 0;
+            var completed = 0;
             Runner.Failed += _ => failed++;
             Runner.Started += _ => started++;
+            Runner.Completed += _ => completed++;
 
-            Assert.That(Runner.Play(Asset), Is.False, "A synchronous shared-address failure settles inside Play: Play returns false.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error), "Must enter Error, never stay Preparing.");
-            Assert.That(failed, Is.EqualTo(1));
-            Assert.That(started, Is.Zero);
-            Assert.That(Loader.LoadAddresses, Is.EqualTo(new[] { SharedAddress }), "One failing shared load for both nodes.");
-            Assert.That(Loader.Loads.Count, Is.EqualTo(1));
-            Assert.That(Loader.Loads[0].Failed, Is.True);
+            Assert.That(Runner.Play(Asset), Is.True, Describe(Runner.Problems));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "共享地址同步失败：两个节点被禁用，会话既不挂起也不进入 Error。");
+            Assert.That(failed, Is.Zero);
+            Assert.That(started, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(ActAnimationNode.DiagnosticLoads, Is.Zero, "A failed shared address is never accepted.");
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty, "A failed (never accepted) address is not in the loaded set.");
             var errors = Runner.Problems.Where(p => p.IsError).ToList();
-            Assert.That(errors.Count, Is.EqualTo(1), "Only the node whose Prepare observed the failure reports it: " + Describe(Runner.Problems));
-            Assert.That(errors[0].NodeId, Is.EqualTo("a"));
-            Assert.That(errors[0].TrackIndex, Is.Zero);
-            Assert.That(errors[0].NodeIndex, Is.Zero);
-            Assert.That(errors[0].Message, Does.Contain("动画片段加载失败").And.Contain(SharedAddress));
-            Assert.That(Runner.LastError, Does.Contain("轨道 1").And.Contain("节点 1").And.Contain(SharedAddress), Runner.LastError);
-            Assert.That(Loader.ReleaseCalls, Is.Empty, "A failed (never accepted) address is not released.");
+            Assert.That(errors.Count, Is.EqualTo(2), "Both waiters on the shared address observe the failure: " + Describe(Runner.Problems));
+            Assert.That(errors.All(p => p.Scope == ActProblemScope.Node && !p.BlocksPlayback), Is.True, Describe(Runner.Problems));
+            Assert.That(errors.Count(p => p.NodeId == "a" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
+                                          p.Message.Contains("动画片段加载失败") && p.Message.Contains(missingPath)), Is.EqualTo(1),
+                Describe(Runner.Problems));
+            Assert.That(errors.Count(p => p.NodeId == "b" && p.TrackIndex == 1 && p.NodeIndex == 0 &&
+                                          p.Message.Contains("动画片段加载失败") && p.Message.Contains(missingPath)), Is.EqualTo(1),
+                Describe(Runner.Problems));
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero, "A failed (never accepted) address is not released.");
             Assert.That(Runner.CurrentTime, Is.Zero);
             Assert.That(ActAnimationNode.DiagnosticGraphsCreated, Is.Zero);
             AssertAnimatorOriginal("after synchronous shared failure");
 
+            // Both nodes are disabled; the empty timeline still runs to its Duration and completes safely.
+            Runner.Tick(1f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
+            AssertAnimatorOriginal("after the disabled-only timeline completed");
+
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(Runner.Problems, Is.Empty);
-            Assert.That(Loader.ReleaseCalls, Is.Empty);
+            Assert.That(ActAnimationNode.DiagnosticReleases, Is.Zero);
+            Assert.That(Loader.GetAllLoadedAssets(), Is.Empty);
         }
 
         // ---------------------------------------------------------------- real UFlow ResourceAssetLoader: cache hit

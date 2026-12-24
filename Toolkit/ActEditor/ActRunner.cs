@@ -22,7 +22,11 @@ namespace PowerCellStudio.Act
         /// <summary>已暂停：时间与物理步都不推进，Resume 后从原时刻续播。Paused.</summary>
         Paused = 3,
 
-        /// <summary>错误：Play 校验/准备失败或运行期节点异常；不进入 Playing，详情见 Problems / LastError，Stop 可回到 Idle。Error.</summary>
+        /// <summary>
+        /// 错误：仅结构/全局（Act 范围）Error 使 Play 失败或运行期通道异常；不进入 Playing，详情见 Problems / LastError，
+        /// Stop 可回到 Idle。节点局部 Error/异常只禁用该节点，其余节点照常 Playing（不进入 Error）。
+        /// Error: only Act-scope structural/global failures set this state; node-local faults just skip that node.
+        /// </summary>
         Error = 4
     }
 
@@ -34,9 +38,10 @@ namespace PowerCellStudio.Act
     /// </summary>
     /// <remarks>
     /// <para><b>状态：</b><see cref="Idle"/> → Play → <see cref="Preparing"/>（有异步准备时）→ <see cref="Playing"/> ⇄
-    /// <see cref="Paused"/> → 自然播完回 <see cref="Idle"/>（<see cref="Completed"/>）；校验/准备/运行期错误进
-    /// <see cref="Error"/>（<see cref="Failed"/>）。Stop 可从任意状态回到 Idle 并把 <see cref="CurrentTime"/> 归零；
-    /// Pause / Resume / Stop 重复调用幂等。</para>
+    /// <see cref="Paused"/> → 自然播完回 <see cref="Idle"/>（<see cref="Completed"/>）；只有结构/全局（Act 范围）校验/准备失败
+    /// 或通道运行期异常才进 <see cref="Error"/>（<see cref="Failed"/>）。节点局部 Error/异常只禁用并跳过该节点，其余节点
+    /// 照常 Playing，<see cref="Problems"/> 记带定位的 Node 范围 Error，<see cref="LastError"/> 保持不变。
+    /// Stop 可从任意状态回到 Idle 并把 <see cref="CurrentTime"/> 归零；Pause / Resume / Stop 重复调用幂等。</para>
     /// <para><b>时间：</b>自动更新（<see cref="AutoUpdate"/> 默认 true）在 <c>Update</c> 中用
     /// <see cref="IgnoreTimeScale"/> 选择 <c>Time.deltaTime</c> 或 <c>Time.unscaledDeltaTime</c>，再乘 <see cref="Speed"/>
     /// 调 <c>Tick</c>；宿主/测试可关闭自动更新后手动 <see cref="Tick"/>（不依赖 Unity Update 顺序）。
@@ -119,8 +124,12 @@ namespace PowerCellStudio.Act
         /// <summary>当前/最近一次会话的总时长（秒）；Error 时保留已编译时长以便定位，Stop 后为 0。</summary>
         public float Duration => _playback != null ? _playback.Duration : _duration;
 
-        /// <summary>最近一次 Play 的校验/编译/准备/运行期问题（含 Warning）；Stop 后清空。Problems of the current/last play.</summary>
-        public IReadOnlyList<ActProblem> Problems => _problems;
+        /// <summary>
+        /// 最近一次 Play 的校验/编译/准备/运行期问题（含 Warning）；Stop 后清空。会话存活期间直接读取内核的实时问题列表
+        /// （这样 Preparing 中刚被禁用的节点错误、Playing 中运行期被禁用节点的 Error 立即可见），会话结束后读已采纳的副本。
+        /// Problems of the current/last play; live while a session is alive, adopted copy afterwards.
+        /// </summary>
+        public IReadOnlyList<ActProblem> Problems => _playback != null ? _playback.Problems : _problems;
 
         /// <summary>最近一次失败的可读原因（含首个 Error 的轨道/节点定位与数量）；成功后清空。Human-readable last failure reason.</summary>
         public string LastError { get; private set; }
@@ -294,7 +303,8 @@ namespace PowerCellStudio.Act
 
         /// <summary>
         /// 开始播放一份 Act：先清理旧会话（活动节点退出并释放、归还自有加载器），再校验并编译、创建会话、
-        /// 启动节点 Prepare。校验/编译失败返回 false 且 State=Error（不进入 Playing）；全部同步就绪则返回 true 时
+        /// 启动节点 Prepare。仅结构/全局（Act 范围）校验/编译/准备失败返回 false 且 State=Error（不进入 Playing）；
+        /// 节点局部错误只禁用该节点，其余节点照常播放（Problems 带 Node 范围 Error）。全部同步就绪则返回 true 时
         /// State=Playing（空 Act 已同步完成回到 Idle）；存在异步准备时返回 true 且 State=Preparing，就绪后自动进入 Playing。
         /// 同一目标同时只有一个会话；不修改资产。对已激活会话再 Play 会先清理旧会话。
         /// </summary>
@@ -342,7 +352,8 @@ namespace PowerCellStudio.Act
 
             var playback = ActPlayback.Compile(asset, target, this, loader, EditModePreviewGate);
             AdoptProblems(playback);
-            if (playback.HasErrors)
+            // 只有 Act 范围（结构/全局）Error 阻塞整条 Act；节点局部 Error 只禁用该节点，其余照常播放。
+            if (playback.HasBlockingErrors)
             {
                 playback.Dispose();
                 ReleaseOwnedLoader();
@@ -376,7 +387,7 @@ namespace PowerCellStudio.Act
                 return;
             }
 
-            if (playback.HasErrors)
+            if (playback.HasBlockingErrors || !playback.IsPrepared)
             {
                 AdoptProblems(playback);
                 _currentTime = playback.Time;
@@ -505,6 +516,7 @@ namespace PowerCellStudio.Act
                     return;
                 }
 
+                SyncNodeProblems(idlePlayback);
                 CheckRuntimeError();
                 return;
             }
@@ -539,6 +551,7 @@ namespace PowerCellStudio.Act
                         return;
                     }
 
+                    SyncNodeProblems(playback);
                     if (CheckRuntimeError())
                     {
                         return;
@@ -565,6 +578,7 @@ namespace PowerCellStudio.Act
                         return;
                     }
 
+                    SyncNodeProblems(playback);
                     if (CheckRuntimeError())
                     {
                         return;
@@ -585,6 +599,7 @@ namespace PowerCellStudio.Act
                         return;
                     }
 
+                    SyncNodeProblems(playback);
                     if (CheckRuntimeError())
                     {
                         return;
@@ -624,6 +639,7 @@ namespace PowerCellStudio.Act
             if (ReferenceEquals(_playback, playback))
             {
                 _currentTime = playback.Time;
+                SyncNodeProblems(playback);
                 CheckRuntimeError();
             }
 
@@ -648,6 +664,7 @@ namespace PowerCellStudio.Act
                 return false;
             }
 
+            SyncNodeProblems(playback);
             if (CheckRuntimeError())
             {
                 return false;
@@ -831,6 +848,22 @@ namespace PowerCellStudio.Act
             return true;
         }
 
+        /// <summary>
+        /// 会话存活期间 <see cref="Problems"/> 直接返回内核的实时问题列表；这里在数量变化时同步已采纳的副本
+        /// （<see cref="_problems"/>），使会话自然结束（<c>_playback</c> 置空）后 Problems 仍保留本轮全部问题。
+        /// 节点运行期钩子异常被内核降级为 Node 范围 Error 时 <see cref="LastError"/> 与 State 不变。
+        /// 稳态无错误时只读一次 Count，不分配、不破坏 0 B 契约。
+        /// </summary>
+        private void SyncNodeProblems(ActPlayback playback)
+        {
+            if (playback == null || playback.Problems.Count == _problems.Count)
+            {
+                return;
+            }
+
+            AdoptProblems(playback);
+        }
+
         private void AdoptProblems(ActPlayback playback)
         {
             _problems.Clear();
@@ -845,6 +878,8 @@ namespace PowerCellStudio.Act
         {
             var errorCount = 0;
             var first = default(ActProblem);
+            var firstBlocking = default(ActProblem);
+            var hasBlocking = false;
             for (var i = 0; i < _problems.Count; i++)
             {
                 if (!_problems[i].IsError)
@@ -857,6 +892,12 @@ namespace PowerCellStudio.Act
                     first = _problems[i];
                 }
 
+                if (!hasBlocking && _problems[i].BlocksPlayback)
+                {
+                    firstBlocking = _problems[i];
+                    hasBlocking = true;
+                }
+
                 errorCount++;
             }
 
@@ -865,20 +906,22 @@ namespace PowerCellStudio.Act
                 return prefix;
             }
 
+            // 阻塞失败时优先摘要 Act 范围（真正导致失败）的那条 Error；仅节点跳过不设置 LastError。
+            var chosen = hasBlocking ? firstBlocking : first;
             var builder = new StringBuilder();
             builder.Append(prefix).Append('：');
-            if (first.TrackIndex >= 0)
+            if (chosen.TrackIndex >= 0)
             {
-                builder.Append("轨道 ").Append(first.TrackIndex + 1);
-                if (first.NodeIndex >= 0)
+                builder.Append("轨道 ").Append(chosen.TrackIndex + 1);
+                if (chosen.NodeIndex >= 0)
                 {
-                    builder.Append(" · 节点 ").Append(first.NodeIndex + 1);
+                    builder.Append(" · 节点 ").Append(chosen.NodeIndex + 1);
                 }
 
                 builder.Append('：');
             }
 
-            builder.Append(first.Message);
+            builder.Append(chosen.Message);
             if (errorCount > 1)
             {
                 builder.Append("（共 ").Append(errorCount).Append(" 个 Error）");

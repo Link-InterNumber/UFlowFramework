@@ -7,10 +7,11 @@ namespace PowerCellStudio.Act
 {
     /// <summary>
     /// Act 数据的通用结构与节点自定义校验：缺失引用、重复 id、时间范围、同轨道重叠，并调用
-    /// 每个节点的 <see cref="ActNode.Validate"/>。<c>Error</c> 阻塞播放，<c>Warning</c> 仅提示。
+    /// 每个节点的 <see cref="ActNode.Validate"/>。结构/全局问题用 <see cref="ActNodeValidationContext.StructuralError"/>
+    /// （Act 范围，阻塞整条播放）；节点自定义 <c>Error</c> 是节点范围，只禁用并跳过该节点；<c>Warning</c> 仅提示。
     /// 只读、不修改资产；不依赖 UI，可供编辑器与后续运行时编译共享。
     /// Generic structural validation plus per-node <see cref="ActNode.Validate"/> hooks. Pure and
-    /// read-only; shared by the editor and future runtime compilation. Errors block playback.
+    /// read-only; shared by the editor and runtime compilation. Structural errors block playback; node errors skip one node.
     /// </summary>
     public static class ActValidator
     {
@@ -58,23 +59,23 @@ namespace PowerCellStudio.Act
                     var context = new ActNodeValidationContext(target, trackIndex, nodeIndex, node, problems);
                     if (node == null)
                     {
-                        context.Error("节点引用或类型丢失");
+                        context.StructuralError("节点引用或类型丢失");
                         continue;
                     }
 
                     var id = node.id;
                     if (string.IsNullOrWhiteSpace(id))
                     {
-                        context.Error("节点 id 缺失");
+                        context.StructuralError("节点 id 缺失");
                     }
                     else if (!ids.Add(id))
                     {
-                        context.Error("节点 id 重复");
+                        context.StructuralError("节点 id 重复");
                     }
 
                     if (!node.HasValidTimeRange || float.IsInfinity(node.End) || node.End <= node.start)
                     {
-                        context.Error("开始时间或时长无效：开始须 ≥ 0，时长须 ≥ 0.01 秒，结束时间须有限");
+                        context.StructuralError("开始时间或时长无效：开始须 ≥ 0，时长须 ≥ 0.01 秒，结束时间须有限");
                     }
                     else
                     {
@@ -200,8 +201,8 @@ namespace PowerCellStudio.Act
                             continue;
                         }
 
-                        left.Context.Error(DescribeTransformConflict(left.Node, right.Node, right.Context));
-                        right.Context.Error(DescribeTransformConflict(right.Node, left.Node, left.Context));
+                        left.Context.StructuralError(DescribeTransformConflict(left.Node, right.Node, right.Context));
+                        right.Context.StructuralError(DescribeTransformConflict(right.Node, left.Node, left.Context));
                     }
                 }
             }
@@ -252,8 +253,8 @@ namespace PowerCellStudio.Act
                         continue;
                     }
 
-                    left.Context.Error(DescribeAnimationConflict(left.Node, right.Node, right.Context));
-                    right.Context.Error(DescribeAnimationConflict(right.Node, left.Node, left.Context));
+                    left.Context.StructuralError(DescribeAnimationConflict(left.Node, right.Node, right.Context));
+                    right.Context.StructuralError(DescribeAnimationConflict(right.Node, left.Node, left.Context));
                 }
             }
         }
@@ -286,8 +287,8 @@ namespace PowerCellStudio.Act
                 var current = timedNodes[i];
                 if (current.Node.start < longest.Node.End)
                 {
-                    current.Error("与同轨道第 " + (longest.NodeIndex + 1) + " 个节点重叠");
-                    longest.Error("与同轨道第 " + (current.NodeIndex + 1) + " 个节点重叠");
+                    current.StructuralError("与同轨道第 " + (longest.NodeIndex + 1) + " 个节点重叠");
+                    longest.StructuralError("与同轨道第 " + (current.NodeIndex + 1) + " 个节点重叠");
                 }
 
                 if (current.Node.End > longest.Node.End)

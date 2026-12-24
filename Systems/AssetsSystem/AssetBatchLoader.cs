@@ -51,7 +51,7 @@ namespace PowerCellStudio
             _labels = labels;
             _totalCount = 0;
             _canceled = false;
-            _loadedLabels = HashSetPool<string>.Get();
+            _loadedLabels ??= HashSetPool<string>.Get();
             if (isConcurrent)
             {
                 for (int i = 0; i < labels.Count; i++)

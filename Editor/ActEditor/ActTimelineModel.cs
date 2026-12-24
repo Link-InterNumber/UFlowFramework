@@ -1065,22 +1065,38 @@ namespace PowerCellStudio.Editor.Act
     /// <summary>校验摘要：Error/Warning 数量与是否阻塞预览。Validation summary for the toolbar and gating.</summary>
     public readonly struct ActValidationSummary
     {
-        /// <summary>Error 数量。Number of blocking errors.</summary>
+        /// <summary>Error 总数（含只跳过单个节点、不阻塞整条的节点局部错误）。Total error count.</summary>
         public int ErrorCount { get; }
 
         /// <summary>Warning 数量。Number of non-blocking warnings.</summary>
         public int WarningCount { get; }
 
+        /// <summary>阻塞整条 Act 预览/播放的 Error 数（结构/全局错误）。Errors that block the whole Act.</summary>
+        public int BlockingErrorCount { get; }
+
+        /// <summary>只禁用并跳过该节点的 Error 数。Node-local errors that only skip the node.</summary>
+        public int NodeErrorCount => ErrorCount > BlockingErrorCount ? ErrorCount - BlockingErrorCount : 0;
+
         /// <summary>问题总数。Total problem count.</summary>
         public int Total => ErrorCount + WarningCount;
 
-        /// <summary>是否存在阻塞性 Error。Whether any error blocks playback/preview.</summary>
+        /// <summary>是否存在任意 Error（含节点局部错误）。Whether any error exists.</summary>
         public bool HasErrors => ErrorCount > 0;
 
-        public ActValidationSummary(int errorCount, int warningCount)
+        /// <summary>是否存在阻塞整条预览的 Error（结构/全局错误）；节点局部 Error 不阻塞。Whether any error blocks the whole Act.</summary>
+        public bool HasBlockingErrors => BlockingErrorCount > 0;
+
+        /// <summary>
+        /// 创建摘要。<paramref name="blockingErrorCount"/> 省略（-1）时按旧语义把全部 Error 视为阻塞，
+        /// 以兼容手工构造摘要的调用方；<see cref="ActEditorValidation.Summarize"/> 会显式传入按作用域统计的数量。
+        /// </summary>
+        public ActValidationSummary(int errorCount, int warningCount, int blockingErrorCount = -1)
         {
             ErrorCount = errorCount < 0 ? 0 : errorCount;
             WarningCount = warningCount < 0 ? 0 : warningCount;
+            BlockingErrorCount = blockingErrorCount < 0
+                ? ErrorCount
+                : (blockingErrorCount > ErrorCount ? ErrorCount : blockingErrorCount);
         }
     }
 
@@ -1101,11 +1117,16 @@ namespace PowerCellStudio.Editor.Act
 
             var errors = 0;
             var warnings = 0;
+            var blocking = 0;
             for (var i = 0; i < problems.Count; i++)
             {
                 if (problems[i].IsError)
                 {
                     errors++;
+                    if (problems[i].BlocksPlayback)
+                    {
+                        blocking++;
+                    }
                 }
                 else
                 {
@@ -1113,7 +1134,7 @@ namespace PowerCellStudio.Editor.Act
                 }
             }
 
-            return new ActValidationSummary(errors, warnings);
+            return new ActValidationSummary(errors, warnings, blocking);
         }
 
         /// <summary>定位文案：「轨道 1 · 节点 2」/「轨道 1」/「全局」。Locates a problem for display.</summary>
@@ -1138,18 +1159,20 @@ namespace PowerCellStudio.Editor.Act
         /// </summary>
         public static string FormatLine(ActProblem problem)
         {
-            return (problem.IsError ? "Error" : "Warning") + " · " + FormatLocation(problem) + "：" + problem.Message;
+            var severity = !problem.IsError ? "Warning" : (problem.Scope == ActProblemScope.Node ? "Error（该节点将被跳过）" : "Error");
+            return severity + " · " + FormatLocation(problem) + "：" + problem.Message;
         }
 
         /// <summary>
-        /// 预览/播放门禁：没有 Error 时返回 true（Warning 不阻塞）；有 Error 时返回 false 并给出原因
-        /// （包含问题数与最多前 <paramref name="maxItems"/> 条带定位的 Error）。
-        /// Preview gate: errors block and produce a located reason; warnings never block.
+        /// 预览/播放门禁：没有阻塞整条 Act 的 Error 时返回 true（Warning 与节点局部 Error 不阻塞——后者只跳过该节点）；
+        /// 有结构/全局 Error 时返回 false 并给出原因（包含问题数与最多前 <paramref name="maxItems"/> 条带定位的 Error）。
+        /// Preview gate: only blocking (structural/global) errors block and produce a located reason;
+        /// node-local errors only skip their node, warnings never block.
         /// </summary>
         public static bool CanPreview(IReadOnlyList<ActProblem> problems, out string reason, int maxItems = 3)
         {
             var summary = Summarize(problems);
-            if (!summary.HasErrors)
+            if (!summary.HasBlockingErrors)
             {
                 reason = null;
                 return true;
@@ -1159,11 +1182,11 @@ namespace PowerCellStudio.Editor.Act
             return false;
         }
 
-        /// <summary>构造阻塞原因文案：Error 数量 + 前若干条含轨道的 Error，例如「有 2 个 Error：轨道 1 · 节点 1：…」。 </summary>
+        /// <summary>构造阻塞原因文案：阻塞 Error 数量 + 前若干条含轨道的阻塞 Error，例如「有 2 个 Error：轨道 1 · 节点 1：…」。</summary>
         public static string BuildBlockReason(IReadOnlyList<ActProblem> problems, int maxItems = 3)
         {
             var summary = Summarize(problems);
-            if (!summary.HasErrors)
+            if (!summary.HasBlockingErrors)
             {
                 return string.Empty;
             }
@@ -1174,12 +1197,12 @@ namespace PowerCellStudio.Editor.Act
             }
 
             var builder = new System.Text.StringBuilder();
-            builder.Append("有 ").Append(summary.ErrorCount).Append(" 个 Error：");
+            builder.Append("有 ").Append(summary.BlockingErrorCount).Append(" 个 Error：");
             var shown = 0;
             for (var i = 0; i < problems.Count && shown < maxItems; i++)
             {
                 var problem = problems[i];
-                if (!problem.IsError)
+                if (!problem.BlocksPlayback)
                 {
                     continue;
                 }
@@ -1193,7 +1216,7 @@ namespace PowerCellStudio.Editor.Act
                 shown++;
             }
 
-            if (summary.ErrorCount > shown)
+            if (summary.BlockingErrorCount > shown)
             {
                 builder.Append("；…");
             }

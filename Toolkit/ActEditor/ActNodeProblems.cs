@@ -4,11 +4,22 @@ using UnityEngine;
 
 namespace PowerCellStudio.Act
 {
-    /// <summary>校验问题的严重程度。错误阻止播放，警告仅提示。Only errors block playback.</summary>
+    /// <summary>校验问题的严重程度。Error 是否阻塞整条播放还取决于 <see cref="ActProblem.Scope"/>（仅 Act 范围阻塞）；Warning 仅提示。</summary>
     public enum ActProblemSeverity
     {
         Warning,
         Error
+    }
+
+    /// <summary>
+    /// 问题的作用范围。<c>Node</c>：节点自身的配置/绑定/资源/运行时错误，只禁用并跳过该节点，
+    /// 其余节点照常预览与播放；<c>Act</c>：整条 Act 的结构或全局错误（非法时长、同轨道重叠、
+    /// 动画/变换通道冲突、重复 id 等），阻塞整条预览与播放。
+    /// </summary>
+    public enum ActProblemScope
+    {
+        Node,
+        Act
     }
 
     /// <summary>
@@ -32,18 +43,28 @@ namespace PowerCellStudio.Act
         /// <summary>节点 id；节点为空或缺失时为 null。Node id, or null when the node is missing.</summary>
         public string NodeId { get; }
 
+        /// <summary>问题的作用范围：节点局部（只跳过该节点）或整条 Act（阻塞播放）。Scope of the problem.</summary>
+        public ActProblemScope Scope { get; }
+
         /// <summary>是否为阻塞性错误。Whether this problem blocks playback.</summary>
         public bool IsError => Severity == ActProblemSeverity.Error;
 
+        /// <summary>
+        /// 是否为阻塞整条 Act 预览/播放的 Error（仅 Act 范围的 Error）。节点局部 Error 只会禁用该节点，
+        /// 其余节点继续预览与播放。
+        /// </summary>
+        public bool BlocksPlayback => Severity == ActProblemSeverity.Error && Scope == ActProblemScope.Act;
+
         /// <summary>创建一条定位到轨道/节点的问题。Creates a located problem.</summary>
         public ActProblem(ActProblemSeverity severity, string message, int trackIndex = -1, int nodeIndex = -1,
-            string nodeId = null)
+            string nodeId = null, ActProblemScope scope = ActProblemScope.Act)
         {
             Severity = severity;
             Message = message ?? string.Empty;
             TrackIndex = trackIndex;
             NodeIndex = nodeIndex;
             NodeId = nodeId;
+            Scope = scope;
         }
     }
 
@@ -87,15 +108,21 @@ namespace PowerCellStudio.Act
             _problems = problems ?? throw new ArgumentNullException(nameof(problems));
         }
 
-        /// <summary>报告阻塞性错误（例如非法字段、缺失资源路径、目标缺少组件）。Report a blocking error.</summary>
-        public void Error(string message) => Report(ActProblemSeverity.Error, message);
+        /// <summary>
+        /// 报告节点局部的 Error（例如非法字段、缺失资源路径、目标缺少组件）：只禁用并跳过该节点，
+        /// 其余节点照常预览与播放。<see cref="StructuralError"/> 用于阻塞整条 Act 的结构错误。
+        /// </summary>
+        public void Error(string message) => Report(ActProblemSeverity.Error, message, ActProblemScope.Node);
+
+        /// <summary>报告阻塞整条 Act 的结构性 Error（同轨道重叠、变换/动画通道冲突等）。</summary>
+        public void StructuralError(string message) => Report(ActProblemSeverity.Error, message, ActProblemScope.Act);
 
         /// <summary>报告非阻塞警告。Report a non-blocking warning.</summary>
-        public void Warning(string message) => Report(ActProblemSeverity.Warning, message);
+        public void Warning(string message) => Report(ActProblemSeverity.Warning, message, ActProblemScope.Node);
 
-        private void Report(ActProblemSeverity severity, string message)
+        private void Report(ActProblemSeverity severity, string message, ActProblemScope scope)
         {
-            _problems.Add(new ActProblem(severity, message, TrackIndex, NodeIndex, Node?.id));
+            _problems.Add(new ActProblem(severity, message, TrackIndex, NodeIndex, Node?.id, scope));
         }
     }
 }

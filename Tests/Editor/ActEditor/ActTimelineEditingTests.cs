@@ -1200,7 +1200,7 @@ namespace PowerCellStudio.Tests
         // ------------------------------------------------------------------ validation feedback
 
         [Test]
-        public void Validation_SummaryFormattingAndPreviewGateBlocksOnlyOnErrors()
+        public void Validation_SummaryFormattingAndPreviewGateBlocksOnlyOnBlockingErrors()
         {
             var track = _asset.tracks[0];
             track.nodes.Add(new ValidatedProbe { id = "warn-only", key = "ok", amount = -1f });
@@ -1209,6 +1209,8 @@ namespace PowerCellStudio.Tests
             Assert.That(warnSummary.ErrorCount, Is.EqualTo(0));
             Assert.That(warnSummary.WarningCount, Is.EqualTo(1));
             Assert.That(warnSummary.HasErrors, Is.False);
+            Assert.That(warnSummary.BlockingErrorCount, Is.EqualTo(0));
+            Assert.That(warnSummary.NodeErrorCount, Is.EqualTo(0));
             Assert.That(ActEditorValidation.CanPreview(warnProblems, out var reason), Is.True, "Warnings never block preview.");
             Assert.That(reason, Is.Null);
 
@@ -1220,6 +1222,9 @@ namespace PowerCellStudio.Tests
             Assert.That(summary.WarningCount, Is.EqualTo(1));
             Assert.That(summary.Total, Is.EqualTo(3));
             Assert.That(summary.HasErrors, Is.True);
+            Assert.That(summary.BlockingErrorCount, Is.EqualTo(2), "Overlap is a structural (Act-scope) error.");
+            Assert.That(summary.NodeErrorCount, Is.EqualTo(0));
+            Assert.That(summary.HasBlockingErrors, Is.True);
             Assert.That(ActEditorValidation.CanPreview(problems, out reason), Is.False);
             Assert.That(reason, Does.Contain("2 个 Error").And.Contain("轨道 1").And.Contain("节点 1").And.Contain("重叠"));
 
@@ -1242,14 +1247,29 @@ namespace PowerCellStudio.Tests
             Assert.That(timeProblem.Message, Does.Contain("重叠"));
             Assert.That(ActEditorValidation.TryGetTimeProblem(problems, 0, 1, out _), Is.True);
 
-            // A custom-field Error is reported under the node but is not a time/overlap problem for the time fields.
+            // A custom-field Error is node-local: it is reported under the node but only disables/skips that node,
+            // so preview is NOT blocked. It is not a time/overlap problem for the time fields either.
             var custom = ActAsset.CreateNew();
             try
             {
                 custom.tracks[0].nodes.Add(new ValidatedProbe { id = "custom", key = "", amount = 1f });
                 var customProblems = ActValidator.Validate(custom);
-                Assert.That(ActEditorValidation.CanPreview(customProblems, out var customReason), Is.False);
-                Assert.That(customReason, Does.Contain("节点 1").And.Contain("key 不能为空"));
+                var customSummary = ActEditorValidation.Summarize(customProblems);
+                Assert.That(customSummary.ErrorCount, Is.EqualTo(1));
+                Assert.That(customSummary.NodeErrorCount, Is.EqualTo(1));
+                Assert.That(customSummary.BlockingErrorCount, Is.EqualTo(0));
+                Assert.That(customSummary.HasBlockingErrors, Is.False);
+                Assert.That(customSummary.HasErrors, Is.True, "HasErrors stays 'any error' for UI/tests.");
+                Assert.That(ActEditorValidation.CanPreview(customProblems, out var customReason), Is.True,
+                    "A node-local Error only skips that node and never blocks the preview.");
+                Assert.That(customReason, Is.Null);
+                Assert.That(ActEditorValidation.BuildBlockReason(customProblems), Is.Empty,
+                    "No blocking error → no block reason.");
+                var customError = customProblems.First(p => p.IsError);
+                Assert.That(customError.Scope, Is.EqualTo(ActProblemScope.Node));
+                Assert.That(customError.BlocksPlayback, Is.False);
+                Assert.That(ActEditorValidation.FormatLine(customError),
+                    Is.EqualTo("Error（该节点将被跳过） · 轨道 1 · 节点 1：key 不能为空"));
                 Assert.That(ActEditorValidation.TryGetTimeProblem(customProblems, 0, 0, out _), Is.False);
                 Assert.That(ActEditorValidation.ProblemsForNode(customProblems, 0, 0).Single().Message, Is.EqualTo("key 不能为空"));
             }

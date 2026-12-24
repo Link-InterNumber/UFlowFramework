@@ -309,7 +309,7 @@ namespace PowerCellStudio.Editor.Act
                     return "未打开 Act，无法预览。";
                 }
 
-                if (HasError(_problems))
+                if (HasBlockingError(_problems))
                 {
                     return ActEditorValidation.BuildBlockReason(_problems);
                 }
@@ -351,7 +351,7 @@ namespace PowerCellStudio.Editor.Act
                     return "未打开 Act：在左侧文件列表选择或新建 Act 后即可预览。";
                 }
 
-                if (HasError(_problems))
+                if (HasBlockingError(_problems))
                 {
                     return "✗ 预览已禁用：" + ActEditorValidation.BuildBlockReason(_problems);
                 }
@@ -370,11 +370,12 @@ namespace PowerCellStudio.Editor.Act
             }
         }
 
-        private static bool HasError(List<ActProblem> problems)
+        /// <summary>是否存在阻塞整条预览的 Error（结构/全局错误）。节点局部 Error 只跳过该节点，不阻塞。</summary>
+        private static bool HasBlockingError(List<ActProblem> problems)
         {
             for (var i = 0; i < problems.Count; i++)
             {
-                if (problems[i].IsError)
+                if (problems[i].BlocksPlayback)
                 {
                     return true;
                 }
@@ -502,7 +503,7 @@ namespace PowerCellStudio.Editor.Act
             }
 
             ValidateCurrent();
-            _state = HasError(_problems) || _state == ActPreviewState.Error ? ActPreviewState.Error : ActPreviewState.Idle;
+            _state = HasBlockingError(_problems) || _state == ActPreviewState.Error ? ActPreviewState.Error : ActPreviewState.Idle;
             _renderDirty = true;
             RaiseChanged();
         }
@@ -537,7 +538,7 @@ namespace PowerCellStudio.Editor.Act
                 _errorReason = null;
                 _lastActionMessage = null;
                 ValidateCurrent();
-                _state = HasError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
+                _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
                 FrameCamera();
                 _renderDirty = true;
                 RaiseChanged();
@@ -578,7 +579,7 @@ namespace PowerCellStudio.Editor.Act
             }
 
             ValidateCurrent();
-            _state = HasError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
+            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
             FrameCamera();
             _renderDirty = true;
             RaiseChanged();
@@ -691,7 +692,7 @@ namespace PowerCellStudio.Editor.Act
             }
 
             ValidateCurrent();
-            _state = HasError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
+            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
             FrameCamera();
             _renderDirty = true;
             RaiseChanged();
@@ -885,10 +886,10 @@ namespace PowerCellStudio.Editor.Act
             }
 
             // 数据未变：刷新校验（目标相关的校验可能变化，例如刚选目标或外部改了组件）。
-            var hadErrors = HasError(_problems);
+            var hadErrors = HasBlockingError(_problems);
             var previousCount = _problems.Count;
             ValidateCurrent();
-            var hasErrors = HasError(_problems);
+            var hasErrors = HasBlockingError(_problems);
             var stateWasError = _state == ActPreviewState.Error;
             if (hasErrors)
             {
@@ -931,7 +932,7 @@ namespace PowerCellStudio.Editor.Act
                 _problems.Add(validation[i]);
             }
 
-            if (HasError(_problems))
+            if (HasBlockingError(_problems))
             {
                 // 新数据有 Error：停止并禁止继续预览；克隆重建回初始状态（不保留旧数据的部分写入）。
                 StopSessionInternal(true, true);
@@ -1011,9 +1012,14 @@ namespace PowerCellStudio.Editor.Act
         /// </summary>
         public bool Play()
         {
-            if (_disposed || _playDomain)
+            if (_disposed)
             {
                 return false;
+            }
+
+            if (_playDomain)
+            {
+                return PlayPlayDomain();
             }
 
             EnsureAssetCurrent();
@@ -1070,7 +1076,25 @@ namespace PowerCellStudio.Editor.Act
         /// <summary>暂停：仅 Playing 时生效（时间与自动推进停止，可在当前时间擦洗或继续）；其它状态幂等忽略。</summary>
         public void Pause()
         {
-            if (_disposed || _playDomain || _state != ActPreviewState.Playing || _runner == null)
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_playDomain)
+            {
+                var playRunner = _playHost == null ? null : _playHost.Runner;
+                if (playRunner != null && playRunner.State == ActRunnerState.Playing)
+                {
+                    playRunner.Pause();
+                    _state = MapRunnerState(playRunner.State);
+                    RaiseChanged();
+                }
+
+                return;
+            }
+
+            if (_state != ActPreviewState.Playing || _runner == null)
             {
                 return;
             }
@@ -1101,7 +1125,7 @@ namespace PowerCellStudio.Editor.Act
             _lastActionMessage = null;
             ClearEventLogInternal();
             ValidateCurrent();
-            _state = HasError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
+            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
             _renderDirty = true;
             RaiseChanged();
         }
@@ -1174,9 +1198,14 @@ namespace PowerCellStudio.Editor.Act
         /// </summary>
         public bool Seek(float time)
         {
-            if (_disposed || _playDomain)
+            if (_disposed)
             {
                 return false;
+            }
+
+            if (_playDomain)
+            {
+                return SeekPlayDomain(time);
             }
 
             EnsureAssetCurrent();
@@ -1287,6 +1316,7 @@ namespace PowerCellStudio.Editor.Act
                 return false;
             }
 
+            AdoptRunnerProblems();
             _time = _runner.CurrentTime;
             _evaluationStarted = true;
             LogScrubCrossings(oldTime, _time, !wasEvaluated, wasPlaying);
@@ -1299,6 +1329,226 @@ namespace PowerCellStudio.Editor.Act
 
         /// <summary>Seek 的别名（播放头擦洗语义一致）。Alias of <see cref="Seek(float)"/> for scrubbing.</summary>
         public bool ScrubTo(float time) => Seek(time);
+
+        /// <summary>
+        /// Play 域隔离预览下的擦洗：暂停真实 Runner 并静默 Seek 到目标时间（不补发进入事件/冲量），
+        /// 克隆立即求值到该时刻，随后可用 <see cref="Play"/> 从该时刻继续。
+        /// </summary>
+        public bool SeekPlayDomain(float time)
+        {
+            if (_disposed || !_playDomain)
+            {
+                return false;
+            }
+
+            var host = _playHost;
+            var runner = host == null ? null : host.Runner;
+            if (runner == null || !host.Succeeded)
+            {
+                _lastActionMessage = GateReason ?? "Play 模式预览尚未就绪。";
+                return false;
+            }
+
+            var duration = runner.Duration;
+            if (float.IsNaN(time) || time < 0f)
+            {
+                time = 0f;
+            }
+            else if (time > duration)
+            {
+                time = duration;
+            }
+
+            if (runner.State == ActRunnerState.Preparing)
+            {
+                // 资源尚在异步准备：记下目标时间，等真实 Runner 进入 Playing 后立即暂停并 Seek 到该时间。
+                _pendingPlayScrub = time;
+                _lastActionMessage = null;
+                return true;
+            }
+
+            if (runner.State == ActRunnerState.Error)
+            {
+                _lastActionMessage = string.IsNullOrEmpty(runner.LastError) ? "Play 模式预览运行失败。" : runner.LastError;
+                return false;
+            }
+
+            if (runner.State == ActRunnerState.Idle)
+            {
+                // 已播完 / 尚未开始：从头重建隔离宿主（干净克隆与干净基准）后暂停在目标时间。
+                _pendingPlayScrub = null;
+                if (!RestartPlayHostFromCurrent())
+                {
+                    return false;
+                }
+
+                runner = _playHost == null ? null : _playHost.Runner;
+                if (runner == null)
+                {
+                    return false;
+                }
+            }
+
+            if (runner.State == ActRunnerState.Playing)
+            {
+                runner.Pause();
+            }
+
+            if (!runner.Seek(time, false))
+            {
+                _lastActionMessage = string.IsNullOrEmpty(runner.LastError) ? "Play 模式预览擦洗失败。" : runner.LastError;
+                return false;
+            }
+
+            _playCompleted = false;
+            _playTime = runner.CurrentTime;
+            _state = ActPreviewState.Paused;
+            _lastActionMessage = null;
+            _renderDirty = true;
+            RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// Play 域预览的播放/继续：Playing/Preparing 直接视为成功；Paused 时恢复真实 Runner；
+        /// 已自然播完（Idle）时重新开始一轮（从时间 0 重建真实会话）。
+        /// </summary>
+        private bool PlayPlayDomain()
+        {
+            var host = _playHost;
+            var runner = host == null ? null : host.Runner;
+            if (runner == null || !host.Succeeded)
+            {
+                _lastActionMessage = GateReason ?? "Play 模式预览尚未就绪。";
+                return false;
+            }
+
+            if (runner.State == ActRunnerState.Playing || runner.State == ActRunnerState.Preparing)
+            {
+                _state = MapRunnerState(runner.State);
+                return true;
+            }
+
+            if (runner.State == ActRunnerState.Paused)
+            {
+                runner.Resume();
+                if (runner.State == ActRunnerState.Playing)
+                {
+                    _pendingPlayScrub = null;
+                    _playCompleted = false;
+                    _state = ActPreviewState.Playing;
+                    _lastActionMessage = null;
+                    RaiseChanged();
+                    return true;
+                }
+            }
+            else if (runner.State == ActRunnerState.Idle && _asset != null)
+            {
+                _playCompleted = false;
+                if (RestartPlayHostFromCurrent())
+                {
+                    _lastActionMessage = null;
+                    return true;
+                }
+            }
+
+            _lastActionMessage = string.IsNullOrEmpty(runner.LastError)
+                ? "无法继续 Play 模式预览。"
+                : runner.LastError;
+            return false;
+        }
+
+        /// <summary>
+        /// Play 域：销毁当前宿主并按当前源/Act 重新启动一轮隔离预览（新克隆 + 新 Runner，取干净初始基准），
+        /// 用于自然播完后的重新播放与播放头擦洗重建。返回是否成功启动。
+        /// </summary>
+        private bool RestartPlayHostFromCurrent()
+        {
+            var oldHost = _playHost;
+            if (oldHost != null)
+            {
+                var oldRunner = oldHost.Runner;
+                if (oldRunner != null)
+                {
+                    oldRunner.StateChanged -= HandlePlayRunnerStateChanged;
+                    oldRunner.EventRaised -= HandlePlayRunnerEventRaised;
+                    oldRunner.Completed -= HandlePlayRunnerCompleted;
+                }
+
+                try
+                {
+                    oldHost.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogException(exception);
+                }
+
+                _playHost = null;
+            }
+
+            _playHostFailed = false;
+            _playError = null;
+            _playCompleted = false;
+            _playTime = 0f;
+            _problems.Clear();
+
+            var source = _source;
+            var asset = _asset;
+            if (source == null || asset == null)
+            {
+                _state = ActPreviewState.Error;
+                _errorReason = "找不到预览源或 Act，无法重新开始 Play 模式预览。";
+                RaiseChanged();
+                return false;
+            }
+
+            ActPreviewRuntimeHost host;
+            try
+            {
+                host = ActPreviewRuntimeHost.Start(source, asset, null, null, null, null, null, _loop, _speed);
+            }
+            catch (Exception exception)
+            {
+                _state = ActPreviewState.Error;
+                _playError = "重新开始 Play 模式预览失败：" + exception.Message;
+                RaiseChanged();
+                return false;
+            }
+
+            _playHost = host;
+            var runner = host.Runner;
+            if (runner != null)
+            {
+                runner.StateChanged += HandlePlayRunnerStateChanged;
+                runner.EventRaised += HandlePlayRunnerEventRaised;
+                runner.Completed += HandlePlayRunnerCompleted;
+                for (var i = 0; i < runner.Problems.Count; i++)
+                {
+                    _problems.Add(runner.Problems[i]);
+                }
+            }
+
+            host.ApplyRenderLayer(ActPreviewScene.RenderLayer);
+            EnsureRenderTexture(320, 200);
+            host.FrameCamera();
+
+            if (!host.Succeeded)
+            {
+                _state = ActPreviewState.Error;
+                _errorReason = runner != null && !string.IsNullOrEmpty(runner.LastError)
+                    ? runner.LastError
+                    : "Play 模式预览启动失败。";
+                _renderDirty = true;
+                RaiseChanged();
+                return false;
+            }
+
+            _state = MapRunnerState(host.RunnerState);
+            _renderDirty = true;
+            RaiseChanged();
+            return true;
+        }
 
         /// <summary>
         /// 手动推进（真实时钟由窗口经 <see cref="EditorUpdate"/> 喂入；测试直接调用）：仅 Playing 时把 <paramref name="deltaTime"/> 秒
@@ -1318,6 +1568,9 @@ namespace PowerCellStudio.Editor.Act
 
             _runner.Tick(deltaTime);
             _evaluationStarted = true;
+            // 运行期节点钩子异常会被内核降级为节点局部 Error（该节点被跳过，会话继续）；每帧同步问题列表，
+            // 使窗口能及时把该节点标红并在校验摘要/属性面板列出。
+            AdoptRunnerProblems();
 
             if (!ReferenceEquals(_runner, null))
             {
@@ -1440,7 +1693,7 @@ namespace PowerCellStudio.Editor.Act
                 return false;
             }
 
-            if (HasError(_problems))
+            if (HasBlockingError(_problems))
             {
                 _state = ActPreviewState.Error;
                 return false;
@@ -1471,6 +1724,8 @@ namespace PowerCellStudio.Editor.Act
                 _insidePlayCall = false;
             }
 
+            // 采纳 Runner 本次 Play 的完整问题列表：含结构校验、节点局部校验 Error（将跳过该节点）、Warning。
+            AdoptRunnerProblems();
             _liveSession = runner.State == ActRunnerState.Playing || runner.State == ActRunnerState.Preparing;
 
             if (!played || runner.State == ActRunnerState.Error)
@@ -1646,6 +1901,7 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
+            AdoptRunnerProblems();
             _liveSession = true;
             if (_state == ActPreviewState.Preparing)
             {
@@ -1686,6 +1942,13 @@ namespace PowerCellStudio.Editor.Act
             if (!ReferenceEquals(runner, _runner) || _disposed)
             {
                 return;
+            }
+
+            // 只在会话仍存活时同步 Runner 问题；Idle（Stop/播完）时 Runner 会清空问题，不能覆盖掉控制器已校验出的
+            // 结构错误列表（例如编辑出非法时长后 Stop → StateChanged(Idle)）。
+            if (runner.State != ActRunnerState.Idle)
+            {
+                AdoptRunnerProblems();
             }
 
             switch (runner.State)
@@ -1940,6 +2203,11 @@ namespace PowerCellStudio.Editor.Act
                 for (var i = 0; i < BoundaryBuffer.Count; i++)
                 {
                     var boundary = BoundaryBuffer[i];
+                    if (IsNodeSkipped(boundary.TrackIndex, boundary.NodeIndex, boundary.NodeId))
+                    {
+                        continue;
+                    }
+
                     if (boundary.Time > lower && boundary.Time <= to + Epsilon)
                     {
                         AppendEvent(new ActPreviewEventEntry(boundary.Time, boundary.Key, boundary.Phase, boundary.NodeId, true, false, 0));
@@ -1951,12 +2219,38 @@ namespace PowerCellStudio.Editor.Act
                 for (var i = BoundaryBuffer.Count - 1; i >= 0; i--)
                 {
                     var boundary = BoundaryBuffer[i];
+                    if (IsNodeSkipped(boundary.TrackIndex, boundary.NodeIndex, boundary.NodeId))
+                    {
+                        continue;
+                    }
+
                     if (boundary.Time > to - Epsilon && boundary.Time <= from + Epsilon)
                     {
                         AppendEvent(new ActPreviewEventEntry(boundary.Time, boundary.Key, boundary.Phase, boundary.NodeId, true, true, 0));
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// 该节点是否已被内核禁用并跳过（节点局部 Error）：擦洗日志的边界模拟只对真实执行的节点记录事件，
+        /// 被跳过的坏节点即使时间上被「越过」也不应出现在事件日志里。
+        /// </summary>
+        private bool IsNodeSkipped(int trackIndex, int nodeIndex, string nodeId)
+        {
+            var problems = _problems;
+            for (var i = 0; i < problems.Count; i++)
+            {
+                var problem = problems[i];
+                if (problem.IsError && !problem.BlocksPlayback &&
+                    ((problem.TrackIndex == trackIndex && problem.NodeIndex == nodeIndex) ||
+                     (!string.IsNullOrEmpty(nodeId) && string.Equals(problem.NodeId, nodeId, StringComparison.Ordinal))))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // ------------------------------------------------------------------ 渲染
@@ -2167,6 +2461,7 @@ namespace PowerCellStudio.Editor.Act
             _playError = null;
             _playCompleted = false;
             _playExitRequested = false;
+            _pendingPlayScrub = null;
             _state = ActPreviewState.Idle;
             _problems.Clear();
             _events.Clear();
@@ -2239,6 +2534,7 @@ namespace PowerCellStudio.Editor.Act
             _playCompleted = false;
             _playExitRequested = false;
             _problems.Clear();
+            _pendingPlayScrub = null;
 
             var runner = host.Runner;
             if (runner != null)
@@ -2301,6 +2597,21 @@ namespace PowerCellStudio.Editor.Act
             {
                 case ActRunnerState.Playing:
                     _state = ActPreviewState.Playing;
+                    if (_pendingPlayScrub.HasValue)
+                    {
+                        // 准备期间拖动播放头：真实 Runner 刚进入 Playing，立刻暂停并静默 Seek 到目标时间。
+                        var target = _pendingPlayScrub.Value;
+                        _pendingPlayScrub = null;
+                        runner.Pause();
+                        if (runner.State == ActRunnerState.Paused && runner.Seek(target, false))
+                        {
+                            _playTime = runner.CurrentTime;
+                            _state = ActPreviewState.Paused;
+                            _lastActionMessage = null;
+                            _renderDirty = true;
+                        }
+                    }
+
                     break;
                 case ActRunnerState.Paused:
                     _state = ActPreviewState.Paused;
@@ -2376,6 +2687,17 @@ namespace PowerCellStudio.Editor.Act
             _playTime = time;
             if (runner != null)
             {
+                if (runner.Problems.Count != _problems.Count)
+                {
+                    _problems.Clear();
+                    for (var i = 0; i < runner.Problems.Count; i++)
+                    {
+                        _problems.Add(runner.Problems[i]);
+                    }
+
+                    changed = true;
+                }
+
                 var mapped = MapRunnerState(runner.State);
                 if (runner.State == ActRunnerState.Idle && _playCompleted)
                 {
@@ -2404,6 +2726,7 @@ namespace PowerCellStudio.Editor.Act
 
         private float _playTime;
         private int _playOwnerId;
+        private float? _pendingPlayScrub;
 
         /// <summary>Play 域启动时使用的窗口归属 id（必须在 <see cref="StartPlayHostFromHandoff"/> 前由窗口设置）。</summary>
         public int PlayOwnerId
@@ -2453,6 +2776,7 @@ namespace PowerCellStudio.Editor.Act
 
             _playHost = null;
             _state = ActPreviewState.Idle;
+            _pendingPlayScrub = null;
             DestroyRenderTextureInternal();
         }
 
@@ -2472,6 +2796,7 @@ namespace PowerCellStudio.Editor.Act
             _playCompleted = false;
             _playExitRequested = false;
             _playTransientAsset = null;
+            _pendingPlayScrub = null;
 
             ActPreviewScene.DestroyStrayRenderTextures(null);
             _renderTexture = null;
@@ -2543,7 +2868,7 @@ namespace PowerCellStudio.Editor.Act
             EnsureRenderTexture(320, 200);
             _lastAssetSignature = _asset == null ? null : Sign(_asset);
             ValidateCurrent();
-            _state = HasError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
+            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
             ActPreviewHandoff.ClearAll(ownerId);
             _renderDirty = true;
             RaiseChanged();

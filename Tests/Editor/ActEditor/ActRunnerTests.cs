@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 using PowerCellStudio.Act;
+using PowerCellStudio.EditorLoader;
 using UnityEngine;
 
 namespace PowerCellStudio.Tests
@@ -26,6 +27,11 @@ namespace PowerCellStudio.Tests
         [TearDown]
         public void TearDown()
         {
+            if (Runner != null)
+            {
+                Runner.Dispose();
+            }
+
             if (_asset != null)
             {
                 UnityEngine.Object.DestroyImmediate(_asset);
@@ -50,6 +56,30 @@ namespace PowerCellStudio.Tests
             var states = new List<ActRunnerState>();
             runner.StateChanged += r => states.Add(r.State);
             return states;
+        }
+
+        /// <summary>
+        /// 用真实池化加载器（<see cref="AssetUtils.SpawnLoader"/> / <see cref="AssetUtils.DeSpawnLoader"/>）包裹
+        /// <see cref="ActRunner.SetLoaderFactory"/>，记录创建/归还的实例，供加载器所有权测试断言。
+        /// </summary>
+        private sealed class LoaderOwnership
+        {
+            public readonly List<IAssetLoader> Created = new List<IAssetLoader>();
+            public readonly List<IAssetLoader> Released = new List<IAssetLoader>();
+
+            public LoaderOwnership(ActRunner runner, string tag = "ActRunnerTests")
+            {
+                runner.SetLoaderFactory(() =>
+                {
+                    var loader = AssetUtils.SpawnLoader(tag);
+                    Created.Add(loader);
+                    return loader;
+                }, loader =>
+                {
+                    Released.Add(loader);
+                    AssetUtils.DeSpawnLoader(loader);
+                });
+            }
         }
 
         // ---------------------------------------------------------------- 默认值与基本流
@@ -612,7 +642,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void AsyncPrepare_Failure_EntersError_DisposesAll_ReleasesOwnedLoaderOnce_AndReportsLocation()
+        public void AsyncPrepare_Failure_DisablesOnlyFailingNode_PlaysReadySibling_ReleasesLoaderOnceAtEnd()
         {
             var ok = Probe("OK", 0f, 1f);
             var slow = Probe("FAIL", 0.5f, 0.5f);
@@ -620,14 +650,9 @@ namespace PowerCellStudio.Tests
             Track(ok);
             Track(slow);
 
-            var created = new List<ControlledAssetLoader>();
-            var released = new List<ControlledAssetLoader>();
-            Runner.SetLoaderFactory(() =>
-            {
-                var loader = new ControlledAssetLoader { index = 9200 + created.Count };
-                created.Add(loader);
-                return loader;
-            }, loader => released.Add((ControlledAssetLoader)loader));
+            var ownership = new LoaderOwnership(Runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
 
             var states = RecordStates(Runner);
             var failed = 0;
@@ -638,33 +663,58 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
             Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0], Is.InstanceOf<EditorFallbackLoader>(), "The factory seam borrows a real pooled fallback loader.");
+            Assert.That(created[0].spawned, Is.True);
             Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.True);
 
             slow.LastRuntime.CompletePrepare(false, "资源加载失败：missing.clip");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing),
+                "单节点 prepare 失败只禁用该节点；OK 已就绪 → 正常进入 Playing。");
             Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(failed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero, "节点局部失败不触发 Failed。");
             Assert.That(completed, Is.Zero);
-            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Error }));
-            Assert.That(ok.LastRuntime.DisposeCalls, Is.EqualTo(1), "A ready sibling is disposed when another node fails.");
+            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Playing }));
+            Assert.That(ok.LastRuntime.DisposeCalls, Is.Zero, "A ready sibling runtime stays alive.");
             Assert.That(slow.LastRuntime.DisposeCalls, Is.EqualTo(1));
             Assert.That(ok.LastRuntime.EnterCalls + slow.LastRuntime.EnterCalls, Is.Zero);
-            Assert.That(released.Count, Is.EqualTo(1), "Owned loader is returned exactly once on prepare failure.");
-            Assert.That(Runner.AssetLoader, Is.Null);
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.TrackIndex == 1 && p.NodeIndex == 0 &&
+            Assert.That(released, Is.Empty, "The session is still alive, so the owned loader is still borrowed.");
+            Assert.That(created[0].spawned, Is.True);
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.TrackIndex == 1 && p.NodeIndex == 0 &&
                                                 p.NodeId == "FAIL-id" && p.Message == "资源加载失败：missing.clip"), Is.True,
                 DescribeProblems(Runner.Problems));
-            Assert.That(Runner.LastError, Does.Contain("轨道 2").And.Contain("节点 1").And.Contain("资源加载失败"),
-                "LastError carries the located cause: " + Runner.LastError);
+            Assert.That(Runner.LastError, Is.Null, "节点局部失败不设置 LastError。");
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
 
-            // Late success from the already-failed session must be ignored entirely.
+            // The ready sibling plays normally through the end; the disabled node never enters.
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ok.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(ok.LastRuntime.TickCalls, Is.EqualTo(1));
+            Assert.That(slow.LastRuntime.EnterCalls, Is.Zero);
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "Only the good sibling's timeline ends; natural completion.");
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(ok.LastRuntime.ExitCalls, Is.EqualTo(1));
+            Assert.That(ok.LastRuntime.DisposeCalls, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(released.Count, Is.EqualTo(1), "Owned loader is returned exactly once at natural end.");
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created[0].spawned, Is.False, "DeSpawnLoader deinitialises the real loader and returns it to the pool.");
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.False);
+            Assert.That(Runner.AssetLoader, Is.Null);
+
+            // Late success from the already-disabled node must be ignored entirely.
             slow.LastRuntime.CompletePrepare(true);
             Runner.Tick(1f);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(Runner.CurrentTime, Is.Zero);
-            Assert.That(failed, Is.EqualTo(1));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(Runner.CurrentTime, Is.EqualTo(1f), "自然播完后 CurrentTime 停在 Duration（Stop 才归零）。");
+            Assert.That(failed, Is.Zero);
             Assert.That(released.Count, Is.EqualTo(1));
-            Assert.That(ok.LastRuntime.EnterCalls, Is.Zero);
+            Assert.That(ok.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(slow.LastRuntime.EnterCalls, Is.Zero);
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
@@ -675,7 +725,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void SyncPrepareFailure_PlayReturnsFalse_EntersError_AndReportsNodeError()
+        public void SyncPrepareFailure_DisablesOnlyFailingNode_PlayStillReturnsTrue_AndReportsNodeError()
         {
             var ok = Probe("OK", 0f, 1f);
             var failing = Probe("BAD", 0f, 1f);
@@ -687,17 +737,28 @@ namespace PowerCellStudio.Tests
             Runner.Failed += _ => events.Add("failed");
             Runner.Completed += _ => events.Add("completed");
 
-            Assert.That(Runner.Play(_asset), Is.False, "A synchronous prepare failure makes Play return false.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(events, Is.EqualTo(new[] { "failed" }));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "BAD-id" && p.TrackIndex == 1 &&
+            Assert.That(Runner.Play(_asset), Is.True, "单节点 prepare 失败只禁用该节点，不使 Play 失败。");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(events, Is.EqualTo(new[] { "started" }));
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "BAD-id" && p.TrackIndex == 1 &&
                                                 p.NodeIndex == 0 && p.Message == "准备阶段失败：字段缺失"), Is.True,
                 DescribeProblems(Runner.Problems));
-            Assert.That(Runner.LastError, Does.Contain("准备阶段失败").And.Contain("轨道 2"));
-            Assert.That(ok.LastRuntime.DisposeCalls, Is.EqualTo(1));
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
+            Assert.That(ok.LastRuntime.DisposeCalls, Is.Zero, "The good sibling runtime stays alive.");
             Assert.That(failing.LastRuntime.DisposeCalls, Is.EqualTo(1));
             Assert.That(ok.LastRuntime.EnterCalls, Is.Zero);
             Assert.That(Runner.CurrentTime, Is.Zero);
+
+            // The good sibling plays; the disabled node is skipped.
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
+            Assert.That(ok.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(failing.LastRuntime.EnterCalls, Is.Zero);
+            Runner.Tick(0.5f);
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(events, Is.EqualTo(new[] { "started", "completed" }));
         }
 
         [Test]
@@ -706,8 +767,9 @@ namespace PowerCellStudio.Tests
             var slow = Probe("S", 0f, 1f);
             slow.asyncPrepare = true;
             Track(slow);
-            var released = new List<ControlledAssetLoader>();
-            Runner.SetLoaderFactory(() => new ControlledAssetLoader { index = 9301 }, loader => released.Add((ControlledAssetLoader)loader));
+            var ownership = new LoaderOwnership(Runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
             var states = RecordStates(Runner);
             var started = 0;
             var completed = 0;
@@ -718,6 +780,9 @@ namespace PowerCellStudio.Tests
 
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0].spawned, Is.True);
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
             var runtime = slow.LastRuntime;
 
             Runner.Stop();
@@ -726,6 +791,10 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.Duration, Is.Zero);
             Assert.That(runtime.DisposeCalls, Is.EqualTo(1), "Cancellation during Prepare disposes the pending runtime.");
             Assert.That(released.Count, Is.EqualTo(1));
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created[0].spawned, Is.False);
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.False);
+            Assert.That(Runner.AssetLoader, Is.Null);
             Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Preparing, ActRunnerState.Idle }));
             Assert.That(started + completed + failed, Is.Zero);
 
@@ -745,6 +814,10 @@ namespace PowerCellStudio.Tests
             // A fresh Play after cancellation works normally and does not receive the old callback.
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(2));
+            Assert.That(created[1].spawned, Is.True);
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[1]));
+            Assert.That(released.Count, Is.EqualTo(1), "Borrowing a fresh loader does not release again.");
             Assert.That(slow.CreateRuntimeCalls, Is.EqualTo(2));
             var fresh = slow.LastRuntime;
             Assert.That(fresh, Is.Not.SameAs(runtime));
@@ -761,16 +834,25 @@ namespace PowerCellStudio.Tests
             var slow = Probe("S", 0f, 1f);
             slow.asyncPrepare = true;
             Track(slow);
-            var released = 0;
-            Runner.SetLoaderFactory(() => new ControlledAssetLoader { index = 9401 }, _ => released++);
+            var ownership = new LoaderOwnership(Runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
 
             Assert.That(Runner.Play(_asset), Is.True);
             var firstRuntime = slow.LastRuntime;
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0].spawned, Is.True);
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
 
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(firstRuntime.DisposeCalls, Is.EqualTo(1), "Re-Play cleans up the old pending session first.");
-            Assert.That(released, Is.EqualTo(1), "Old owned loader is returned before the new session borrows another.");
+            Assert.That(released.Count, Is.EqualTo(1), "Old owned loader is returned before the new session borrows another.");
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created.Count, Is.EqualTo(2));
+            Assert.That(created[1].spawned, Is.True, "The pooled loader is initialised again for the new session.");
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[1]));
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[1]), Is.True);
             Assert.That(slow.CreateRuntimeCalls, Is.EqualTo(2));
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Preparing));
             Assert.That(Runner.CurrentTime, Is.Zero);
@@ -791,7 +873,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void NodeFaultDuringTick_EntersError_InvokesFailed_StopsEvaluation_AndCleansUp()
+        public void NodeFaultDuringTick_DisablesOnlyThatNode_KeepsPlaying_UpdatesProblems_AndCompletesNormally()
         {
             var bad = Probe("BAD", 0f, 1f);
             bad.throwOnTick = true;
@@ -806,27 +888,37 @@ namespace PowerCellStudio.Tests
 
             Assert.That(Runner.Play(_asset), Is.True);
             Runner.Tick(0.5f);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing), "节点 Tick 异常不再让 Runner 进入 Error。");
             Assert.That(Runner.CurrentTime, Is.EqualTo(0.5f));
             Assert.That(Runner.Duration, Is.EqualTo(1f));
-            Assert.That(failed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
             Assert.That(completed, Is.Zero);
-            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Playing, ActRunnerState.Error }));
-            Assert.That(Runner.LastError, Does.Contain("OnTick").And.Contain("轨道 1").And.Contain("节点 1"));
-            Assert.That(Runner.Problems.Any(p => p.IsError && p.NodeId == "BAD-id" && p.Message.Contains("probe tick boom")), Is.True,
+            Assert.That(states, Is.EqualTo(new[] { ActRunnerState.Playing }));
+            Assert.That(Runner.LastError, Is.Null);
+            Assert.That(Runner.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                p.NodeId == "BAD-id" && p.TrackIndex == 0 && p.NodeIndex == 0 &&
+                                                p.Message.Contains("OnTick") && p.Message.Contains("probe tick boom")), Is.True,
                 DescribeProblems(Runner.Problems));
+            Assert.That(Runner.Problems.Any(p => p.BlocksPlayback), Is.False);
             Assert.That(bad.LastRuntime.ExitCalls, Is.EqualTo(1), "Faulted active node is still exited during cleanup.");
             Assert.That(bad.LastRuntime.DisposeCalls, Is.EqualTo(1));
-            Assert.That(other.LastRuntime.DisposeCalls, Is.EqualTo(1), "All runtimes are disposed when leaving Error.");
+            Assert.That(other.LastRuntime.DisposeCalls, Is.Zero, "The good sibling runtime stays alive and playing.");
+            Assert.That(other.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.TickCalls, Is.EqualTo(1));
 
             var badTicks = bad.LastRuntime.TickCalls;
             var otherTicks = other.LastRuntime.TickCalls;
             Runner.Tick(0.5f);
-            Runner.Tick(0.5f);
             Assert.That(bad.LastRuntime.TickCalls, Is.EqualTo(badTicks));
-            Assert.That(other.LastRuntime.TickCalls, Is.EqualTo(otherTicks), "No further node evaluation after Error.");
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Error));
-            Assert.That(failed, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.TickCalls, Is.GreaterThan(otherTicks), "The good sibling keeps ticking after the bad one is disabled.");
+            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle), "The remaining sibling completes naturally at the end.");
+            Assert.That(Runner.CurrentTime, Is.EqualTo(1f));
+            Assert.That(completed, Is.EqualTo(1));
+            Assert.That(failed, Is.Zero);
+            Assert.That(other.LastRuntime.ExitCalls, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.DisposeCalls, Is.EqualTo(1));
+            Assert.That(bad.LastRuntime.ExitCalls, Is.EqualTo(1), "No duplicate exit for the disabled node.");
+            Assert.That(bad.LastRuntime.DisposeCalls, Is.EqualTo(1));
 
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
@@ -849,37 +941,39 @@ namespace PowerCellStudio.Tests
         {
             var node = Probe("A", 0f, 1f);
             Track(node);
-            var created = new List<ControlledAssetLoader>();
-            var released = new List<ControlledAssetLoader>();
-            Runner.SetLoaderFactory(() =>
-            {
-                var loader = new ControlledAssetLoader { index = 9500 + created.Count };
-                created.Add(loader);
-                return loader;
-            }, loader => released.Add((ControlledAssetLoader)loader));
+            var ownership = new LoaderOwnership(Runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
 
             Assert.That(Runner.AssetLoader, Is.Null);
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0], Is.InstanceOf<EditorFallbackLoader>(), "SpawnLoader returns the real pooled editor fallback loader.");
+            Assert.That(created[0].spawned, Is.True);
             Assert.That(Runner.AssetLoader, Is.SameAs(created[0]));
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.True);
             var firstLoader = created[0];
 
             Runner.Tick(0.25f);
             Runner.Stop();
             Assert.That(released.Count, Is.EqualTo(1));
             Assert.That(released[0], Is.SameAs(firstLoader));
+            Assert.That(firstLoader.spawned, Is.False, "DeSpawnLoader deinitialises the real loader before returning it to the pool.");
             Assert.That(Runner.AssetLoader, Is.Null);
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(firstLoader), Is.False);
             Runner.Stop();
             Assert.That(released.Count, Is.EqualTo(1), "Repeated Stop never double-returns the loader.");
 
             // Natural completion returns the owned loader exactly once.
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(created.Count, Is.EqualTo(2));
-            Assert.That(created[1], Is.Not.SameAs(firstLoader));
+            Assert.That(created[1].spawned, Is.True, "The pooled loader is initialised for the new session.");
+            Assert.That(Runner.AssetLoader, Is.SameAs(created[1]));
             Runner.Tick(1f);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
             Assert.That(released.Count, Is.EqualTo(2));
             Assert.That(released[1], Is.SameAs(created[1]));
+            Assert.That(created[1].spawned, Is.False);
             Assert.That(Runner.AssetLoader, Is.Null);
             Runner.Stop();
             Assert.That(released.Count, Is.EqualTo(2));
@@ -891,6 +985,7 @@ namespace PowerCellStudio.Tests
             Assert.That(created.Count, Is.EqualTo(4));
             Assert.That(released.Count, Is.EqualTo(3));
             Assert.That(released[2], Is.SameAs(created[2]));
+            Assert.That(created[3].spawned, Is.True);
             Assert.That(Runner.AssetLoader, Is.SameAs(created[3]));
         }
 
@@ -899,43 +994,60 @@ namespace PowerCellStudio.Tests
         {
             var node = Probe("A", 0f, 1f);
             Track(node);
-            var injected = new ControlledAssetLoader { index = 9600 };
-            var ownedCreated = 0;
-            var ownedReleased = 0;
-            Runner.SetLoaderFactory(() =>
+            var injected = AssetUtils.SpawnLoader("injected");
+            var ownership = new LoaderOwnership(Runner, "owned");
+            var ownedCreated = ownership.Created;
+            var ownedReleased = ownership.Released;
+            try
             {
-                ownedCreated++;
-                return new ControlledAssetLoader { index = 9601 + ownedCreated };
-            }, _ => ownedReleased++);
+                Assert.That(injected, Is.InstanceOf<EditorFallbackLoader>());
+                Assert.That(injected.spawned, Is.True);
 
-            Runner.SetAssetLoader(injected);
-            Assert.That(Runner.AssetLoader, Is.SameAs(injected));
-            Assert.That(Runner.Play(_asset), Is.True);
-            Assert.That(Runner.AssetLoader, Is.SameAs(injected));
-            Assert.That(ownedCreated, Is.Zero, "An injected loader takes precedence over the owned factory.");
-            Assert.That(node.LastCompileContext, Is.Not.Null);
-            Assert.That(node.LastCompileContext.Loader, Is.SameAs(injected), "Compile context exposes the borrowed loader to nodes.");
-            Runner.Tick(0.5f);
-            Runner.Stop();
-            Assert.That(Runner.AssetLoader, Is.SameAs(injected), "Injected loader ownership stays with the caller after Stop.");
-            Assert.That(ownedReleased, Is.Zero);
-            Assert.That(injected.DeinitCalls, Is.Zero, "Runner must not Deinit a borrowed loader.");
+                Runner.SetAssetLoader(injected);
+                Assert.That(Runner.AssetLoader, Is.SameAs(injected));
+                Assert.That(Runner.Play(_asset), Is.True);
+                Assert.That(Runner.AssetLoader, Is.SameAs(injected));
+                Assert.That(ownedCreated, Is.Empty, "An injected loader takes precedence over the owned factory.");
+                Assert.That(node.LastCompileContext, Is.Not.Null);
+                Assert.That(node.LastCompileContext.Loader, Is.SameAs(injected), "Compile context exposes the borrowed loader to nodes.");
+                Runner.Tick(0.5f);
+                Runner.Stop();
+                Assert.That(Runner.AssetLoader, Is.SameAs(injected), "Injected loader ownership stays with the caller after Stop.");
+                Assert.That(ownedReleased, Is.Empty);
+                Assert.That(injected.spawned, Is.True, "Runner must not Deinit a borrowed loader.");
+                Assert.That(AssetUtils.GetAllActiveLoaders().Contains(injected), Is.True);
 
-            // Replay reuses the same injected loader.
-            Assert.That(Runner.Play(_asset), Is.True);
-            Runner.Tick(1f);
-            Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
-            Assert.That(ownedCreated, Is.Zero);
-            Assert.That(ownedReleased, Is.Zero);
+                // Replay reuses the same injected loader.
+                Assert.That(Runner.Play(_asset), Is.True);
+                Runner.Tick(1f);
+                Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+                Assert.That(ownedCreated, Is.Empty);
+                Assert.That(ownedReleased, Is.Empty);
+                Assert.That(injected.spawned, Is.True);
 
-            // Clearing the injection falls back to the owned factory path.
-            Runner.SetAssetLoader(null);
-            Assert.That(Runner.AssetLoader, Is.Null);
-            Assert.That(Runner.Play(_asset), Is.True);
-            Assert.That(ownedCreated, Is.EqualTo(1));
-            Assert.That(Runner.AssetLoader, Is.Not.SameAs(injected));
-            Runner.Stop();
-            Assert.That(ownedReleased, Is.EqualTo(1));
+                // Clearing the injection falls back to the owned factory path.
+                Runner.SetAssetLoader(null);
+                Assert.That(Runner.AssetLoader, Is.Null);
+                Assert.That(Runner.Play(_asset), Is.True);
+                Assert.That(ownedCreated.Count, Is.EqualTo(1));
+                Assert.That(ownedCreated[0], Is.Not.SameAs(injected), "The pool hands out another loader while the injected one is still held.");
+                Assert.That(ownedCreated[0].spawned, Is.True);
+                Assert.That(Runner.AssetLoader, Is.SameAs(ownedCreated[0]));
+                Runner.Stop();
+                Assert.That(ownedReleased.Count, Is.EqualTo(1));
+                Assert.That(ownedReleased[0], Is.SameAs(ownedCreated[0]));
+                Assert.That(ownedCreated[0].spawned, Is.False);
+                Assert.That(Runner.AssetLoader, Is.Null);
+                Assert.That(injected.spawned, Is.True, "The caller-owned injected loader is still alive after the owned one is returned.");
+            }
+            finally
+            {
+                Runner.Dispose();
+                if (injected.spawned)
+                {
+                    AssetUtils.DeSpawnLoader(injected);
+                }
+            }
         }
 
         [Test]
@@ -953,17 +1065,27 @@ namespace PowerCellStudio.Tests
             Assert.That(Runner.LastError, Does.Contain("加载器"));
             Assert.That(failed, Is.EqualTo(1));
             Assert.That(released, Is.Zero);
+            Assert.That(Runner.AssetLoader, Is.Null);
             Assert.That(node.CreateRuntimeCalls, Is.Zero, "No compile/runtimes happen when no loader can be obtained.");
             Assert.That(Runner.Problems.Any(p => p.IsError && p.Message.Contains("加载器")), Is.True);
 
-            // Clearing both callbacks restores the default AssetUtils spawn path.
+            // Clearing both callbacks restores the default AssetUtils spawn path (pooled EditorFallbackLoader).
             Runner.SetLoaderFactory(null, null);
             Runner.Stop();
             Assert.That(Runner.Play(_asset), Is.True);
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Playing));
             Assert.That(Runner.AssetLoader, Is.Not.Null);
+            Assert.That(Runner.AssetLoader, Is.InstanceOf<EditorFallbackLoader>());
+            Assert.That(Runner.AssetLoader.spawned, Is.True);
+            Assert.That(Runner.AssetLoader.tag, Is.EqualTo(nameof(ActRunner)));
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(Runner.AssetLoader), Is.True);
+
+            var defaultLoader = Runner.AssetLoader;
             Runner.Stop();
             Assert.That(Runner.State, Is.EqualTo(ActRunnerState.Idle));
+            Assert.That(Runner.AssetLoader, Is.Null);
+            Assert.That(defaultLoader.spawned, Is.False, "Stop returns the default owned loader to the pool.");
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(defaultLoader), Is.False);
         }
 
         // ---------------------------------------------------------------- OnDestroy 与多 Runner
@@ -973,15 +1095,20 @@ namespace PowerCellStudio.Tests
         {
             var node = Probe("A", 0f, 2f);
             Track(node);
-            var released = new List<ControlledAssetLoader>();
             var runner = NewRunner("Act04_ToDestroy", out var go);
-            runner.SetLoaderFactory(() => new ControlledAssetLoader { index = 9701 }, loader => released.Add((ControlledAssetLoader)loader));
+            var ownership = new LoaderOwnership(runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
             var completed = 0;
             var failed = 0;
             runner.Completed += _ => completed++;
             runner.Failed += _ => failed++;
 
             Assert.That(runner.Play(_asset), Is.True);
+            Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0].spawned, Is.True);
+            Assert.That(runner.AssetLoader, Is.SameAs(created[0]));
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.True);
             runner.Tick(0.5f);
             var runtime = node.LastRuntime;
             Assert.That(runtime.EnterCalls, Is.EqualTo(1));
@@ -995,6 +1122,10 @@ namespace PowerCellStudio.Tests
             Assert.That(runtime.ExitLocals, Is.EqualTo(new[] { 0.5f }));
             Assert.That(runtime.DisposeCalls, Is.EqualTo(1), "Destroy cleanup disposes each runtime exactly once.");
             Assert.That(released.Count, Is.EqualTo(1), "Destroy cleanup returns the owned loader once.");
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created[0].spawned, Is.False);
+            Assert.That(runner.AssetLoader, Is.Null);
+            Assert.That(AssetUtils.GetAllActiveLoaders().Contains(created[0]), Is.False);
             Assert.That(completed, Is.Zero);
             Assert.That(failed, Is.Zero);
             Assert.That(runner.State, Is.EqualTo(ActRunnerState.Idle));
@@ -1018,23 +1149,30 @@ namespace PowerCellStudio.Tests
             slow.asyncPrepare = true;
             Track(slow);
             var runner = NewRunner("Act04_PreparingDestroy", out var go);
-            var released = 0;
-            runner.SetLoaderFactory(() => new ControlledAssetLoader { index = 9702 }, _ => released++);
+            var ownership = new LoaderOwnership(runner);
+            var created = ownership.Created;
+            var released = ownership.Released;
             Assert.That(runner.Play(_asset), Is.True);
             var runtime = slow.LastRuntime;
             Assert.That(runner.State, Is.EqualTo(ActRunnerState.Preparing));
+            Assert.That(created.Count, Is.EqualTo(1));
+            Assert.That(created[0].spawned, Is.True);
+            Assert.That(runner.AssetLoader, Is.SameAs(created[0]));
 
             // Direct cleanup path (what OnDestroy calls) is callable in EditMode; Dispose is idempotent.
             runner.Dispose();
             runner.Dispose();
             Assert.That(runtime.DisposeCalls, Is.EqualTo(1));
-            Assert.That(released, Is.EqualTo(1));
+            Assert.That(released.Count, Is.EqualTo(1));
+            Assert.That(released[0], Is.SameAs(created[0]));
+            Assert.That(created[0].spawned, Is.False);
+            Assert.That(runner.AssetLoader, Is.Null);
             Assert.That(runner.State, Is.EqualTo(ActRunnerState.Idle));
 
             runtime.CompletePrepare(true);
             Assert.That(runtime.EnterCalls, Is.Zero);
             Assert.That(runtime.DisposeCalls, Is.EqualTo(1));
-            Assert.That(released, Is.EqualTo(1));
+            Assert.That(released.Count, Is.EqualTo(1));
             UnityEngine.Object.DestroyImmediate(go);
         }
 

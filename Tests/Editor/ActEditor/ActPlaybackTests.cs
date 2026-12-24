@@ -685,7 +685,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void AsyncPrepare_FailureReportsLocatedError_DisposesEverything_AndIgnoresLateSuccess()
+        public void AsyncPrepare_FailureDisablesThatNode_SessionStillPreparesAndPlaysTheRest_AndIgnoresLateSuccess()
         {
             var a = Probe("A", 0f, 1f);
             a.asyncPrepare = true;
@@ -699,28 +699,44 @@ namespace PowerCellStudio.Tests
             var runtimeA = a.LastRuntime;
             runtimeA.CompletePrepare(false, "A 的资源加载失败");
             Assert.That(playback.IsPreparing, Is.False);
-            Assert.That(playback.IsPrepared, Is.False);
+            Assert.That(playback.IsPrepared, Is.True, "B 已就绪：只禁用失败的 A，会话完成准备并继续播放。");
+            Assert.That(playback.HasBlockingErrors, Is.False);
             Assert.That(playback.HasErrors, Is.True);
+            Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
+            Assert.That(playback.IsNodeDisabled(playback.FindNodeSlot("A-id")), Is.True);
             Assert.That(callbacks, Is.EqualTo(1));
-            Assert.That(playback.Problems.Any(p => p.IsError && p.Message == "A 的资源加载失败" &&
+            Assert.That(playback.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                  p.Message == "A 的资源加载失败" &&
                                                   p.TrackIndex == 0 && p.NodeIndex == 0 && p.NodeId == "A-id"), Is.True,
                 DescribeProblems(playback));
             Assert.That(runtimeA.DisposeCalls, Is.EqualTo(1));
-            Assert.That(b.LastRuntime.DisposeCalls, Is.EqualTo(1), "Sibling runtimes must be disposed when preparation fails.");
+            Assert.That(b.LastRuntime.DisposeCalls, Is.Zero, "Sibling runtime stays alive: the session is still playable.");
             Assert.That(a.LastRuntime.EnterCalls + b.LastRuntime.EnterCalls, Is.Zero);
 
-            // Late callback after failure/dispose: ignored, no state change, no exception.
+            // Late callback after the node was disabled: ignored, no state change, no exception.
             runtimeA.CompletePrepare(true);
-            playback.Advance(0.5f);
             Assert.That(playback.IsPreparing, Is.False);
-            Assert.That(playback.IsPrepared, Is.False);
-            Assert.That(playback.Time, Is.Zero);
+            Assert.That(playback.IsPrepared, Is.True);
             Assert.That(callbacks, Is.EqualTo(1));
             Assert.That(runtimeA.DisposeCalls, Is.EqualTo(1));
+            Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
+            Assert.That(playback.Problems.Count(p => p.IsError), Is.EqualTo(1));
+
+            // The good sibling still plays; the disabled node never enters or ticks.
+            playback.Advance(0.5f);
+            Assert.That(playback.Time, Is.EqualTo(0.5f));
+            Assert.That(playback.ActiveCount, Is.EqualTo(1));
+            Assert.That(playback.IsNodeActive(playback.FindNodeSlot("B-id")), Is.True);
+            Assert.That(playback.IsNodeActive(playback.FindNodeSlot("A-id")), Is.False);
+            Assert.That(b.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(b.LastRuntime.TickCalls, Is.EqualTo(1));
+            Assert.That(a.LastRuntime.EnterCalls, Is.Zero);
+            playback.Advance(0.5f);
+            Assert.That(b.LastRuntime.ExitCalls, Is.EqualTo(1));
         }
 
         [Test]
-        public void AsyncPrepare_ReportFalseWithoutError_AddsLocationError_AndErrorWithTrueIsAlsoFailure()
+        public void AsyncPrepare_ReportFalseWithoutError_AddsLocationError_AndErrorWithTrue_AlsoDisablesNode()
         {
             var a = Probe("A", 0f, 1f);
             a.asyncPrepare = true;
@@ -731,9 +747,13 @@ namespace PowerCellStudio.Tests
                 var runtime = a.LastRuntime;
                 runtime.CompletePrepare(true, "带错误信息也视为失败");
                 Assert.That(playback.HasErrors, Is.True);
-                Assert.That(playback.IsPrepared, Is.False);
+                Assert.That(playback.HasBlockingErrors, Is.False);
+                Assert.That(playback.IsPrepared, Is.True, "唯一节点被禁用后，空时间线仍算准备完成。");
+                Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
                 var problem = playback.Problems.Last(p => p.IsError);
                 Assert.That(problem.Message, Is.EqualTo("带错误信息也视为失败"));
+                Assert.That(problem.Scope, Is.EqualTo(ActProblemScope.Node));
+                Assert.That(problem.BlocksPlayback, Is.False);
                 Assert.That(problem.TrackIndex, Is.Zero);
                 Assert.That(problem.NodeIndex, Is.Zero);
                 Assert.That(problem.NodeId, Is.EqualTo("A-id"));
@@ -750,15 +770,19 @@ namespace PowerCellStudio.Tests
                 playback.Prepare(null);
                 b.LastRuntime.CompletePrepare(false);
                 Assert.That(playback.HasErrors, Is.True);
+                Assert.That(playback.HasBlockingErrors, Is.False);
+                Assert.That(playback.IsPrepared, Is.True);
                 var problem = playback.Problems.Last(p => p.IsError);
                 Assert.That(problem.Message, Is.EqualTo("节点准备失败"));
+                Assert.That(problem.Scope, Is.EqualTo(ActProblemScope.Node));
                 Assert.That(problem.TrackIndex, Is.Zero);
                 Assert.That(problem.NodeIndex, Is.Zero);
                 Assert.That(problem.NodeId, Is.EqualTo("B-id"));
                 Assert.That(b.LastRuntime.DisposeCalls, Is.EqualTo(1));
             }
 
-            // Earlier success followed by later failure still fails the whole session; callbacks fire once.
+            // Earlier success followed by later failure: only the failing node is disabled; the ready sibling keeps its
+            // runtime and the session prepares normally; callbacks fire once.
             ProbeLog.Clear();
             var c = Probe("C", 0f, 1f);
             c.asyncPrepare = true;
@@ -774,10 +798,12 @@ namespace PowerCellStudio.Tests
                 ((KernelProbeRuntime)c.LastRuntime).CompletePrepare(true);
                 Assert.That(playback.IsPrepared, Is.False, "Still waiting for D.");
                 ((KernelProbeRuntime)d.LastRuntime).CompletePrepare(false, "D 失败");
-                Assert.That(playback.IsPrepared, Is.False);
+                Assert.That(playback.IsPrepared, Is.True, "D 被禁用后其余节点已就绪。");
                 Assert.That(playback.HasErrors, Is.True);
+                Assert.That(playback.HasBlockingErrors, Is.False);
+                Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
                 Assert.That(callbackCount, Is.EqualTo(1));
-                Assert.That(c.LastRuntime.DisposeCalls, Is.EqualTo(1));
+                Assert.That(c.LastRuntime.DisposeCalls, Is.Zero, "Ready sibling runtime stays alive.");
                 Assert.That(d.LastRuntime.DisposeCalls, Is.EqualTo(1));
             }
         }
@@ -856,7 +882,7 @@ namespace PowerCellStudio.Tests
         }
 
         [Test]
-        public void Compile_RuntimeFactoryFaultsBecomeLocatedErrorsAndDisposeCreatedSiblings()
+        public void Compile_RuntimeFactoryFaults_DisableOnlyThoseNodes_GoodSiblingStillPlays()
         {
             var ok = Probe("A", 0f, 1f);
             var throwing = Probe("T", 0f, 1f);
@@ -868,20 +894,38 @@ namespace PowerCellStudio.Tests
             TrackWith(nullReturn);
 
             using var playback = ActPlayback.Compile(_asset, Target, Runner, null);
+            Assert.That(playback.HasBlockingErrors, Is.False, "节点局部 CreateRuntime 失败不阻塞其余节点。\n" + DescribeProblems(playback));
             Assert.That(playback.HasErrors, Is.True);
-            Assert.That(ok.LastRuntime.DisposeCalls, Is.EqualTo(1), "A runtime created before later failures must be disposed.");
-            Assert.That(playback.Problems.Any(p => p.IsError && p.TrackIndex == 1 && p.NodeIndex == 0 &&
+            Assert.That(playback.DisabledNodeCount, Is.EqualTo(2));
+            Assert.That(playback.IsNodeDisabled(playback.FindNodeSlot("T-id")), Is.True);
+            Assert.That(playback.IsNodeDisabled(playback.FindNodeSlot("N-id")), Is.True);
+            Assert.That(playback.IsNodeDisabled(playback.FindNodeSlot("A-id")), Is.False);
+            Assert.That(ok.LastRuntime.DisposeCalls, Is.Zero, "The good sibling runtime stays alive.");
+            Assert.That(playback.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                  p.TrackIndex == 1 && p.NodeIndex == 0 &&
                                                   p.NodeId == "T-id" && p.Message.Contains("probe create boom")), Is.True,
                 DescribeProblems(playback));
-            Assert.That(playback.Problems.Any(p => p.IsError && p.TrackIndex == 2 && p.NodeIndex == 0 &&
+            Assert.That(playback.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                  p.TrackIndex == 2 && p.NodeIndex == 0 &&
                                                   p.NodeId == "N-id" && p.Message.Contains("null")), Is.True,
                 DescribeProblems(playback));
             Assert.That(playback.Problems.Any(p => p.IsError && p.NodeId == "A-id"), Is.False,
                 "A valid sibling must not be blamed.\n" + DescribeProblems(playback));
+
+            // The good sibling still prepares and plays; the disabled nodes never enter.
+            Assert.That(playback.Prepare(null), Is.True);
+            Assert.That(playback.IsPrepared, Is.True, DescribeProblems(playback));
+            playback.Advance(0.5f);
+            Assert.That(playback.ActiveCount, Is.EqualTo(1));
+            Assert.That(playback.IsNodeActive(playback.FindNodeSlot("A-id")), Is.True);
+            Assert.That(ok.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(ok.LastRuntime.TickCalls, Is.EqualTo(1));
+            playback.Advance(0.5f);
+            Assert.That(ok.LastRuntime.ExitCalls, Is.EqualTo(1));
         }
 
         [Test]
-        public void PrepareThrows_BecomesLocatedErrorAndDisposesSiblings()
+        public void PrepareThrows_DisablesThatNode_RecordsLocatedNodeError_AndGoodSiblingStillPlays()
         {
             var throwing = Probe("T", 0f, 1f);
             throwing.throwOnPrepare = true;
@@ -892,16 +936,30 @@ namespace PowerCellStudio.Tests
             var completed = playback.Prepare(null);
             Assert.That(completed, Is.True, "A synchronously throwing Prepare settles the preparation in the same call.");
             Assert.That(playback.IsPreparing, Is.False);
-            Assert.That(playback.IsPrepared, Is.False);
+            Assert.That(playback.IsPrepared, Is.True, "Only the throwing node is disabled; the sibling is ready.");
             Assert.That(playback.HasErrors, Is.True);
-            Assert.That(playback.Problems.Any(p => p.IsError && p.NodeId == "T-id" && p.Message.Contains("probe prepare boom") &&
+            Assert.That(playback.HasBlockingErrors, Is.False);
+            Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
+            Assert.That(playback.IsNodeDisabled(playback.FindNodeSlot("T-id")), Is.True);
+            Assert.That(playback.Problems.Any(p => p.IsError && p.Scope == ActProblemScope.Node && !p.BlocksPlayback &&
+                                                  p.NodeId == "T-id" && p.Message.Contains("probe prepare boom") &&
                                                   p.TrackIndex == 0 && p.NodeIndex == 0), Is.True, DescribeProblems(playback));
             Assert.That(throwing.LastRuntime.DisposeCalls, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.DisposeCalls, Is.Zero, "The good sibling runtime stays alive.");
+
+            playback.Advance(0.5f);
+            Assert.That(playback.ActiveCount, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.EnterCalls, Is.EqualTo(1));
+            Assert.That(other.LastRuntime.TickCalls, Is.EqualTo(1));
+            Assert.That(throwing.LastRuntime.EnterCalls, Is.Zero);
+
+            playback.Dispose();
             Assert.That(other.LastRuntime.DisposeCalls, Is.EqualTo(1));
+            Assert.That(throwing.LastRuntime.DisposeCalls, Is.EqualTo(1), "Already-disabled runtime is not disposed twice.");
         }
 
         [Test]
-        public void RuntimeHookFaults_StopEvaluationRecordLocatedError_AndDisposeStillExitsAndDisposes()
+        public void RuntimeHookFaults_DisableOnlyTheFaultingNode_RecordLocatedNodeError_AndDisposeIsSafe()
         {
             var tickThrow = Probe("T", 0f, 1f);
             tickThrow.throwOnTick = true;
@@ -909,22 +967,28 @@ namespace PowerCellStudio.Tests
             using (var playback = CompilePrepared(_asset))
             {
                 playback.Advance(0.5f);
-                Assert.That(playback.HasRuntimeError, Is.True);
+                Assert.That(playback.HasRuntimeError, Is.False, "节点异常只禁用该节点，不是全局运行期错误。");
+                Assert.That(playback.HasBlockingErrors, Is.False);
                 Assert.That(playback.HasErrors, Is.True);
+                Assert.That(playback.DisabledNodeCount, Is.EqualTo(1));
+                Assert.That(playback.ActiveCount, Is.Zero);
                 var problem = playback.Problems.Last(p => p.IsError);
+                Assert.That(problem.Scope, Is.EqualTo(ActProblemScope.Node));
+                Assert.That(problem.BlocksPlayback, Is.False);
                 Assert.That(problem.TrackIndex, Is.Zero);
                 Assert.That(problem.NodeIndex, Is.Zero);
                 Assert.That(problem.NodeId, Is.EqualTo("T-id"));
                 Assert.That(problem.Message, Contains.Substring("OnTick"));
                 Assert.That(problem.Message, Contains.Substring("probe tick boom"));
 
-                // Error stops further evaluation; no new entries/exits leak after the fault.
+                // The disabled node is not evaluated again; it was exited once and disposed once on the fault path.
                 var tickCalls = tickThrow.LastRuntime.TickCalls;
                 playback.Advance(1f);
                 Assert.That(tickThrow.LastRuntime.TickCalls, Is.EqualTo(tickCalls));
-                playback.Dispose();
-                Assert.That(tickThrow.LastRuntime.ExitCalls, Is.EqualTo(1), "Dispose still attempts exit for the active node.");
+                Assert.That(tickThrow.LastRuntime.ExitCalls, Is.EqualTo(1), "The faulted active node is still exited once.");
                 Assert.That(tickThrow.LastRuntime.DisposeCalls, Is.EqualTo(1));
+                playback.Dispose();
+                Assert.That(tickThrow.LastRuntime.DisposeCalls, Is.EqualTo(1), "Dispose is idempotent for a disabled node.");
             }
 
             ProbeLog.Clear();
@@ -935,12 +999,15 @@ namespace PowerCellStudio.Tests
             using (var playback = CompilePrepared(_asset))
             {
                 playback.Advance(0.5f);
-                Assert.That(playback.HasRuntimeError, Is.True);
+                Assert.That(playback.HasRuntimeError, Is.False);
+                Assert.That(playback.HasBlockingErrors, Is.False);
+                Assert.That(playback.ActiveCount, Is.Zero);
                 Assert.That(playback.Problems.Last(p => p.IsError).Message, Contains.Substring("OnEnter"));
-                playback.Dispose();
                 Assert.That(enterThrow.LastRuntime.EnterCalls, Is.EqualTo(1));
                 Assert.That(enterThrow.LastRuntime.TickCalls, Is.Zero, "A throwing OnEnter must not be ticked afterwards.");
                 Assert.That(enterThrow.LastRuntime.ExitCalls, Is.EqualTo(1));
+                Assert.That(enterThrow.LastRuntime.DisposeCalls, Is.EqualTo(1));
+                playback.Dispose();
                 Assert.That(enterThrow.LastRuntime.DisposeCalls, Is.EqualTo(1));
             }
         }
