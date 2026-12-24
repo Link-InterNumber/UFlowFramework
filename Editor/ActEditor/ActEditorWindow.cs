@@ -1,328 +1,2090 @@
+using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Globalization;
+using System.IO;
+using PowerCellStudio.Act;
 using UnityEditor;
+using UnityEditor.UIElements;
 using UnityEngine;
+using UnityEngine.UIElements;
 
-namespace PowerCellStudio.Editor
+namespace PowerCellStudio.Editor.Act
 {
-    public class ActEditorWindow : EditorWindow
+    /// <summary>
+    /// Act 编辑器新窗口（UI Toolkit）。四区布局：左侧 Act 文件库 + 节点库，中间时间轴，
+    /// 右侧节点属性面板；顶部工具条显示当前 Act、脏标记/保存与校验摘要。
+    /// New UI Toolkit Act editor window: Act file library and node library on the left, timeline in
+    /// the center, node inspector on the right, and a toolbar with dirty/save/validation summary.
+    /// </summary>
+    public sealed partial class ActEditorWindow : EditorWindow
     {
-        private const float TrackHeight = 28f;
-        public static readonly float HeaderWidth = 180f;
-        private const float TimeRulerHeight = 22f;
-        private const float ToolbarControlHeight = 20f;
+        private const float SidebarWidth = 320f;
+        private const float InspectorWidth = 320f;
+        private const string SessionAssetKey = "UFlow.ActEditor.CurrentAssetPath";
+        private const string SessionSelectionKey = "UFlow.ActEditor.Selection";
+        // session state keys let reopened/reloaded windows continue from the same Act and node.
 
-        internal static readonly Color TimelineBackground = new Color(0.105f, 0.115f, 0.135f, 1f);
-        internal static readonly Color TimelineRowBackground = new Color(0.145f, 0.16f, 0.19f, 1f);
-        internal static readonly Color TimelineHeaderBackground = new Color(0.12f, 0.135f, 0.16f, 1f);
-        internal static readonly Color TimelineGridColor = new Color(0.55f, 0.62f, 0.72f, 0.12f);
-        internal static readonly Color PlayheadColor = new Color(1f, 0.32f, 0.26f, 1f);
+        private static readonly Color TitleColor = new Color(0.9f, 0.93f, 0.98f, 1f);
+        private static readonly Color MutedColor = new Color(0.62f, 0.67f, 0.74f, 1f);
+        private static readonly Color AccentColor = new Color(0.36f, 0.68f, 1f, 1f);
+        private static readonly Color DangerColor = new Color(1f, 0.46f, 0.42f, 1f);
+        private static readonly Color WarningColor = new Color(1f, 0.76f, 0.36f, 1f);
+        private static readonly Color SuccessColor = new Color(0.55f, 0.85f, 0.62f, 1f);
+        private static readonly Color PanelColor = new Color(0.16f, 0.17f, 0.2f, 0.96f);
+        private static readonly Color ListColor = new Color(0.11f, 0.12f, 0.145f, 1f);
+        private static readonly Color RowColor = new Color(0.18f, 0.2f, 0.24f, 1f);
+        private static readonly Color RowHoverColor = new Color(0.23f, 0.27f, 0.33f, 1f);
+        private static readonly Color RowSelectedColor = new Color(0.16f, 0.33f, 0.52f, 1f);
+        private static readonly Color SeparatorColor = new Color(0.3f, 0.33f, 0.38f, 0.8f);
 
-        private ActAsset _asset;
-        private Vector2 _scroll;
-        private float _zoom = 1f; // 秒/像素比例的倒数
-        private float _pixelsPerSecond = 100f;
+        private ActEditorSession _session;
+        private ActAsset _boundAsset;
+        private ToolbarSearchField _searchField;
+        private TextField _rootField;
+        private Label _rootError;
+        private Label _countLabel;
+        private ScrollView _listScroll;
+        private Button _duplicateButton;
+        private Button _renameButton;
+        private Button _deleteButton;
+        private Button _pingButton;
+        private VisualElement _renameRow;
+        private TextField _renameField;
+        private Label _feedbackLabel;
 
-        private ActClipData _selection;
+        private Label _toolbarActName;
+        private Label _toolbarDirtyLabel;
+        private Button _saveButton;
+        private Button _undoButton;
+        private Button _redoButton;
+        private Button _validationButton;
+        private ScrollView _validationDetails;
+        private bool _validationDetailsOpen = true;
+        private List<ActProblem> _problems = new List<ActProblem>();
 
-        #region Preview
+        // 选择模型：_selection 保存全部选中节点；_selectedTrack/_selectedNode 始终指向主选节点（最后点击/属性面板对象）。
+        private readonly List<ActNodeRef> _selection = new List<ActNodeRef>();
+        // 与 _selection 并行的节点 id 快照：撤销/重做导致下标指向别的节点时据此清理失效选择。
+        private readonly List<string> _selectedIds = new List<string>();
+        private ActNodeRef _selectionAnchor = ActNodeRef.None;
+        private int _selectedTrack = -1;
+        private int _selectedNode = -1;
+        private float _playheadTime;
+        private VisualElement _overlay;
+        private VisualElement _keyTarget;
 
-        private ActRuntimePlayer _previewTarget;
-        private ActPreview _preview;
-
-        #endregion
-
+        /// <summary>打开 Act 编辑器窗口（Tools/UFlow/Act/Act Editor）。</summary>
         public static void Open()
         {
-            GetWindow<ActEditorWindow>("Act Editor");
+            var window = GetWindow<ActEditorWindow>("Act Editor");
+            window.minSize = new Vector2(1080f, 620f);
+            window.Show();
+            window.Focus();
         }
 
         private void OnEnable()
         {
-            _zoom = 1f;
-            _pixelsPerSecond = 100f;
-            minSize = new Vector2(720f, 320f);
+            EnsureSession();
+            RestoreTimelineViewState();
+            RestoreWindowState();
+            EditorApplication.projectChanged += OnProjectChanged;
+            Undo.undoRedoPerformed += OnUndoRedoPerformed;
+            EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            if (Application.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                // Play 域（进入 Play 时域重载后的新窗口实例）：只等待/显示当前窗口的隔离 Play 预览。
+                if (_preview != null)
+                {
+                    _preview.Changed -= OnPreviewChanged;
+                    _preview.TextureChanged -= OnPreviewTextureChanged;
+                    _preview.Dispose();
+                    _preview = null;
+                }
+
+                _previewPlayRequested = ActPreviewHandoff.WasPlayRequested(GetInstanceID());
+                _previewSuspendedForPlay = false;
+                _previewRestorePending = false;
+                _preview = new ActPreviewController { PlayOwnerId = GetInstanceID() };
+                _preview.Changed += OnPreviewChanged;
+                _preview.TextureChanged += OnPreviewTextureChanged;
+                _preview.BeginPlayDomain();
+                AttachPreviewClock();
+            }
+            else
+            {
+                _previewSuspendedForPlay = false;
+                _previewRestorePending = ActPreviewHandoff.HasPending(GetInstanceID());
+                EnsurePreviewController();
+                AttachPreviewClock();
+            }
         }
 
         private void OnDisable()
         {
-            _preview?.Dispose();
-            _preview = null;
+            CleanupPreviewOnDisable();
+            EditorApplication.projectChanged -= OnProjectChanged;
+            Undo.undoRedoPerformed -= OnUndoRedoPerformed;
+            SaveTimelineViewState();
+            CancelTimelineGesture();
+            UnregisterTimelineCallbacks();
+            CancelDrag();
+            DisposeInspectorSerializedObject();
+            ReleaseSession();
         }
 
-        private void OnGUI()
+        private void OnDestroy()
         {
-            EditorUIStyle.DrawWindowBackground(new Rect(Vector2.zero, position.size));
-            HandleKeyboardShortcutsIMGUI();
-            DrawToolbar();
-            if (_asset == null)
+            OnPreviewDestroy();
+        }
+
+        private void EnsureSession()
+        {
+            if (_session != null)
             {
-                GUILayout.Space(EditorUIStyle.ContentSpacing);
-                using (new EditorGUILayout.VerticalScope(EditorUIStyle.PanelBox))
-                {
-                    EditorGUILayout.LabelField("No ActAsset Selected", EditorUIStyle.HeaderTitle);
-                    EditorGUILayout.LabelField("Assign an existing asset above or create a new timeline to begin.", EditorUIStyle.MutedLabel);
-                }
                 return;
             }
 
-            // Ruler
-            var rulerRect = GUILayoutUtility.GetRect(0, position.width, TimeRulerHeight, TimeRulerHeight);
-            DrawTimeRuler(rulerRect);
-
-            // Tracks
-            var contentHeight = Mathf.Max(position.height - TimeRulerHeight, (_asset.tracks.Count + 1) * TrackHeight);
-            var viewRect = new Rect(0, TimeRulerHeight, position.width, position.height - TimeRulerHeight);
-            var contentRect = new Rect(0, TimeRulerHeight, position.width - 5, contentHeight);
-            EditorGUI.DrawRect(viewRect, TimelineBackground);
-            _scroll = GUI.BeginScrollView(viewRect, _scroll, contentRect);
-            float y = TimeRulerHeight + TrackHeight;
-
-            for (int i = 0; i < _trackRenders.Count; i++)
-            {
-                var track = _trackRenders[i];
-                var rowRect = new Rect(0, y, contentRect.width, TrackHeight);
-                var height = track.DrawTrackRow(rowRect, ref _selection, ref _scroll, _pixelsPerSecond);
-                y += height;
-            }
-
-            GUI.EndScrollView();
-
-            if (Event.current.type == EventType.Repaint) Repaint();
+            _session = new ActEditorSession(ActEditorSettings.Load());
+            _session.CurrentAssetChanged += OnCurrentAssetChanged;
+            _session.CatalogChanged += OnCatalogChanged;
         }
 
-        // 键盘监听（IMGUI）
-        private void HandleKeyboardShortcutsIMGUI()
+        private void ReleaseSession()
         {
-            var e = Event.current;
-            if (e.isScrollWheel && e.mousePosition.x > HeaderWidth) // Ctrl + 滚轮缩放
+            if (_session == null)
             {
-                if (e.delta.y > 0) // Ctrl + 滚轮向下
-                    _pixelsPerSecond = Mathf.Clamp(_pixelsPerSecond * 0.9f, 30f, 400f);
-                else
-                    _pixelsPerSecond = Mathf.Clamp(_pixelsPerSecond * 1.1f, 30f, 400f);
-                e.Use();
-            }
-            // if (e.isMouse && e.type == EventType.MouseDown )
-            // {
-            //     _selection = null;
-            //     GUI.FocusControl(null);
-            // }
-            if (e.type != EventType.KeyDown) return;
-            bool ctrl = e.control || e.command;
-
-            if (ctrl && e.keyCode == KeyCode.S) // Ctrl/Cmd + S
-            {
-                if (_asset != null)
-                {
-                    EditorUtility.SetDirty(_asset);
-                    AssetDatabase.SaveAssets();
-                    Debug.Log("ACT saved.");
-                }
-                e.Use();
+                return;
             }
 
-            if (e.keyCode == KeyCode.Delete && _selection != null) // Delete 删除选中片段
-            {
-                Undo.RecordObject(_asset, "Delete Clip");
-                foreach (var tk in _asset.tracks)
-                    if (tk.clips.Remove(_selection)) break;
-                _selection = null;
-                EditorUtility.SetDirty(_asset);
-                Repaint();
-                e.Use();
-            }
-
-            if (ctrl && (e.keyCode == KeyCode.Equals || e.keyCode == KeyCode.Plus)) // Ctrl + +
-            {
-                _pixelsPerSecond = Mathf.Clamp(_pixelsPerSecond * 1.1f, 30f, 400f);
-                e.Use();
-            }
-            if (ctrl && e.keyCode == KeyCode.Minus) // Ctrl + -
-            {
-                _pixelsPerSecond = Mathf.Clamp(_pixelsPerSecond * 0.9f, 30f, 400f);
-                e.Use();
-            }
+            _session.CurrentAssetChanged -= OnCurrentAssetChanged;
+            _session.CatalogChanged -= OnCatalogChanged;
+            _session.Dispose();
+            _session = null;
         }
 
-        private List<TrackRenderer> _trackRenders;
-        private void DrawToolbar()
+        private void CreateGUI()
         {
-            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
+            EnsureSession();
+            RestoreWindowState();
+            BuildUi();
+            RefreshAll();
+            if (_previewRestorePending && _preview != null && !_preview.IsPlayDomain)
             {
-                GUILayout.Label("ACT", EditorStyles.boldLabel, GUILayout.Width(30f));
-                _asset = (ActAsset)EditorGUILayout.ObjectField(_asset, typeof(ActAsset), false,
-                    GUILayout.Width(220f), GUILayout.Height(ToolbarControlHeight));
-                if (_asset == null)
+                _previewRestorePending = false;
+                RestoreWindowAfterPlayPreview();
+                return;
+            }
+
+            if (_previewView != null && _preview != null && !_preview.IsPlayDomain)
+            {
+                _previewView.SetTexture(_preview.EnsureRenderTexture(320, 200));
+            }
+
+            RefreshPreviewControls();
+        }
+
+        /// <summary>
+        /// 域重载或关闭重开后，从 SessionState 恢复当前 Act 与选中节点，让编辑器可继续工作。
+        /// SessionState 只在本次编辑器会话内有效；资产已不存在时静默丢弃。
+        /// </summary>
+        private void RestoreWindowState()
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            // Read the persisted selection before opening the Act: opening raises
+            // CurrentAssetChanged, which intentionally clears the saved selection for a new Act.
+            var selection = SessionState.GetString(SessionSelectionKey, string.Empty);
+            if (_session.CurrentAsset == null)
+            {
+                var assetPath = SessionState.GetString(SessionAssetKey, string.Empty);
+                if (!string.IsNullOrEmpty(assetPath) && _session.Open(assetPath))
                 {
-                    if (GUILayout.Button("Create", EditorUIStyle.TabButton, GUILayout.Width(58f)))
+                    _boundAsset = _session.CurrentAsset;
+                }
+                else if (!string.IsNullOrEmpty(assetPath))
+                {
+                    SessionState.SetString(SessionAssetKey, string.Empty);
+                }
+            }
+
+            if (_session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            RestoreSelectionFromSession(selection);
+        }
+
+        private void RestoreSelectionFromSession(string raw)
+        {
+            ResetSelectionState();
+            if (_session == null || _session.CurrentAsset == null || string.IsNullOrEmpty(raw))
+            {
+                return;
+            }
+
+            var parts = raw.Split(',');
+            if (parts.Length == 2 &&
+                int.TryParse(parts[0], out var trackIndex) &&
+                int.TryParse(parts[1], out var nodeIndex))
+            {
+                var single = new ActNodeRef(trackIndex, nodeIndex);
+                if (ActSelectionEdits.IsValid(_session.CurrentAsset, single))
+                {
+                    _selection.Add(single);
+                    _selectionAnchor = single;
+                }
+            }
+            else if (raw.StartsWith("multi:", StringComparison.Ordinal))
+            {
+                // multi:t:n;t:n|primary|anchor
+                var body = raw.Substring("multi:".Length);
+                var sections = body.Split('|');
+                var refs = sections[0].Split(';');
+                for (var i = 0; i < refs.Length; i++)
+                {
+                    var pair = refs[i].Split(':');
+                    if (pair.Length != 2 || !int.TryParse(pair[0], out var t) || !int.TryParse(pair[1], out var n))
                     {
-                        string path = EditorUtility.SaveFilePanelInProject("Create New ActAsset", "New ActAsset", "asset", "Please enter a file name to save the act asset to");
-                        if (!string.IsNullOrEmpty(path))
-                        {
-                            var newAsset = CreateInstance<ActAsset>();
-                            AssetDatabase.CreateAsset(newAsset, path);
-                            AssetDatabase.SaveAssets();
-                            _asset = newAsset;
-                            EditorUtility.FocusProjectWindow();
-                            Selection.activeObject = newAsset;
-                        } 
+                        continue;
                     }
-                }
-                
-                GUILayout.Space(6f);
-                GUILayout.Label("Preview", EditorStyles.miniLabel, GUILayout.Width(46f));
-                _previewTarget = (ActRuntimePlayer)EditorGUILayout.ObjectField(_previewTarget, typeof(ActRuntimePlayer), true,
-                    GUILayout.Width(170f), GUILayout.Height(ToolbarControlHeight));
-                if (_preview == null && _previewTarget && _asset)
-                {
-                    _preview = new ActPreview(_asset, _previewTarget);
-                }
-                if (_previewTarget == null || _asset == null)
-                {
-                    if (_preview != null)
+
+                    var reference = new ActNodeRef(t, n);
+                    if (ActSelectionEdits.IsValid(_session.CurrentAsset, reference) && !ActSelectionEdits.Contains(_selection, reference))
                     {
-                        _preview.Dispose();
-                        _preview = null;
+                        _selection.Add(reference);
                     }
-                }
-                else if (_preview != null && _preview.Asset != _asset)
-                {
-                    _preview.SetAsset(_asset);
-                }
-                else if (_preview != null && _preview.Target != _previewTarget)
-                {
-                    _preview.SetTarget(_previewTarget);
                 }
 
-                if (_preview != null)
+                if (_selection.Count > 0)
                 {
-                    _preview.Loop = GUILayout.Toggle(_preview.Loop, "Loop", EditorStyles.toolbarButton, GUILayout.Width(44f));
-                    GUILayout.Label($"{_preview.CurrentTime:0.00}s", EditorStyles.miniLabel, GUILayout.Width(48f));
-                    GUI.enabled = !_preview.IsPlaying;
-                    if (GUILayout.Button("▶", EditorStyles.toolbarButton, GUILayout.Width(30f)))
+                    _selectionAnchor = ParseRefPair(sections.Length > 2 ? sections[2] : null);
+                    if (!ActSelectionEdits.Contains(_selection, _selectionAnchor))
                     {
-                        _preview.Play();
+                        _selectionAnchor = _selection[0];
                     }
-                    GUI.enabled = _preview.IsPlaying;
-                    if (GUILayout.Button("Ⅱ", EditorStyles.toolbarButton, GUILayout.Width(30f)))
+
+                    var primary = ParseRefPair(sections.Length > 1 ? sections[1] : null);
+                    if (ActSelectionEdits.Contains(_selection, primary))
                     {
-                        _preview.Pause();
-                    }
-                    GUI.enabled = true;
-                    if (GUILayout.Button("■", EditorStyles.toolbarButton, GUILayout.Width(30f)))
-                    {
-                        _preview.Stop();
+                        _selectedTrack = primary.TrackIndex;
+                        _selectedNode = primary.NodeIndex;
                     }
                 }
-                if (_asset == null)
+            }
+
+            if (_selection.Count > 0 && _selectedTrack < 0)
+            {
+                _selectedTrack = _selection[0].TrackIndex;
+                _selectedNode = _selection[0].NodeIndex;
+            }
+
+            EnsureSelectionValid();
+            CaptureSelectedIds();
+        }
+
+        private static ActNodeRef ParseRefPair(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return ActNodeRef.None;
+            }
+
+            var pair = text.Split(':');
+            if (pair.Length == 2 && int.TryParse(pair[0], out var t) && int.TryParse(pair[1], out var n))
+            {
+                return new ActNodeRef(t, n);
+            }
+
+            return ActNodeRef.None;
+        }
+
+        private void OnCurrentAssetChanged()
+        {
+            SessionState.SetString(SessionAssetKey, _session == null ? string.Empty : _session.CurrentAssetPath ?? string.Empty);
+            SessionState.SetString(SessionSelectionKey, string.Empty);
+            SyncPreviewAsset();
+            if (_session == null || _overlay == null)
+            {
+                return;
+            }
+
+            CancelTimelineGesture();
+            ResetSelectionState();
+            _playheadTime = 0f;
+            CancelDrag();
+            HideTrackDeletePrompt();
+            ResetTimelineScroll();
+            RefreshAll();
+        }
+
+        private void OnCatalogChanged()
+        {
+            if (_session == null || _overlay == null)
+            {
+                return;
+            }
+
+            RefreshAll();
+        }
+
+        private void OnProjectChanged()
+        {
+            // Fallback path: also covers changes observed by the Project window without a direct import callback.
+            ActCatalog.NotifyAssetDatabaseChanged();
+        }
+
+        private void OnRootKeyDown(KeyDownEvent evt)
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            var ctrl = evt.ctrlKey || evt.commandKey;
+            var shift = evt.shiftKey;
+            var alt = evt.altKey;
+            var textInput = IsTextInputTarget(evt);
+
+            if (evt.keyCode == KeyCode.Escape)
+            {
+                if (CancelTimelineGesture())
                 {
-                    if (_trackRenders != null) _trackRenders = null;
+                    ShowTimelineFeedback("已取消当前拖动（Esc），未修改资产、未登记撤销。", false);
+                    evt.StopPropagation();
                     return;
                 }
-                if (_trackRenders == null || _trackRenders.Count != _asset.tracks.Count)
+
+                if (_dragCandidate || _dragActive)
                 {
-                    _trackRenders = _asset.tracks.Select(o => new TrackRenderer(_asset, o)).ToList();
+                    CancelDrag();
+                    ShowLibraryFeedback("已取消拖动（Esc），未修改资产。", false);
+                    evt.StopPropagation();
+                    return;
                 }
 
+                if (_pendingDeleteTrack >= 0)
+                {
+                    HideTrackDeletePrompt();
+                    evt.StopPropagation();
+                    return;
+                }
 
-                GUILayout.FlexibleSpace();
-                //  GUILayout.Label($"Duration: {_asset.duration:0.00}s");
-                //  _asset.duration = Mathf.Max(0.1f, EditorGUILayout.Slider(_asset.duration, 0.1f, 120f, GUILayout.Width(200)));
+                if (!textInput && _selection.Count > 0)
+                {
+                    ClearSelection();
+                    ShowTimelineFeedback("已清空选择（Esc）。", false);
+                    evt.StopPropagation();
+                }
 
-                GUILayout.Space(8f);
-                GUILayout.Label("Zoom", EditorStyles.miniLabel, GUILayout.Width(34f));
-                _pixelsPerSecond = Mathf.Clamp(EditorGUILayout.Slider(_pixelsPerSecond, 30f, 400f, GUILayout.Width(130f)), 10f, 600f);
+                return;
+            }
 
-                if (!GUILayout.Button("+ Track", EditorUIStyle.TabButton, GUILayout.Width(62f))) return;
-                Undo.RecordObject(_asset, "Add Track");
-                _asset.tracks.Add(new ActTrackData() { name = $"Track {_asset.tracks.Count + 1}" });
-                EditorUtility.SetDirty(_asset);
+            // Ctrl/Cmd+S 在文本输入控件内也生效（不与该控件的编辑快捷键冲突），保证随时可保存当前 Act。
+            if (evt.keyCode == KeyCode.S && ctrl && !alt)
+            {
+                SaveCurrentAsset();
+                evt.StopPropagation();
+                return;
+            }
+
+            if (textInput)
+            {
+                // 文本输入控件内保留其自身的 Ctrl+C/V/A/Z 与方向键/Delete 编辑行为。
+                return;
+            }
+
+            if (ctrl && !alt)
+            {
+                switch (evt.keyCode)
+                {
+                    case KeyCode.Z when shift:
+                        PerformRedo();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.Z:
+                        PerformUndo();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.Y:
+                        PerformRedo();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.C:
+                        CopySelectedNodes();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.V:
+                        PasteClipboardAtPlayhead();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.D:
+                        DuplicateSelectedNodes();
+                        evt.StopPropagation();
+                        return;
+                    case KeyCode.A:
+                        SelectAllNodes();
+                        evt.StopPropagation();
+                        return;
+                }
+            }
+
+            if (evt.keyCode == KeyCode.Delete || evt.keyCode == KeyCode.Backspace)
+            {
+                if (_selection.Count > 0)
+                {
+                    DeleteSelectedNodes();
+                    evt.StopPropagation();
+                }
+
+                return;
+            }
+
+            if (evt.keyCode == KeyCode.LeftArrow || evt.keyCode == KeyCode.RightArrow)
+            {
+                if (_selection.Count > 0)
+                {
+                    var direction = evt.keyCode == KeyCode.RightArrow ? 1 : -1;
+                    NudgeSelectedNodes(direction, shift);
+                    evt.StopPropagation();
+                }
             }
         }
 
-        private bool onPreviewDraw;
-        private void DrawTimeRuler(Rect rect)
+        private void PerformUndo()
         {
-            EditorGUI.DrawRect(rect, TimelineBackground);
-            float totalPixels = Mathf.Max(rect.width - HeaderWidth, 0);
-            float totalTime = totalPixels / _pixelsPerSecond;
-
-            // Header
-            EditorGUI.DrawRect(new Rect(rect.x, rect.y, HeaderWidth, rect.height), TimelineHeaderBackground);
-            GUI.Label(new Rect(rect.x + 10, rect.y + 2, HeaderWidth - 20, rect.height - 4), "TRACK / TIME", EditorStyles.miniBoldLabel);
-
-            // Ruler body
-            var body = new Rect(rect.x + HeaderWidth, rect.y, rect.width - HeaderWidth, rect.height);
-            Handles.color = TimelineGridColor;
-            Handles.DrawLine(new Vector3(body.x, body.yMax), new Vector3(body.xMax, body.yMax));
-
-            // Tick every 0.5s
-            for (float t = 0; t <= Mathf.Max(_asset?.duration ?? totalTime, totalTime) + 0.001f; t += 0.5f)
+            if (_session == null || _session.CurrentAsset == null)
             {
-                float x = body.x + t * _pixelsPerSecond - _scroll.x;
-                if (x < body.x || x > body.xMax) continue;
-
-                bool major = Mathf.Abs(t - Mathf.Round(t)) < 0.001f;
-                float h = major ? 14f : 8f;
-                Handles.color = new Color(0.72f, 0.78f, 0.88f, major ? 0.5f : 0.24f);
-                Handles.DrawLine(new Vector3(x, body.yMax - h), new Vector3(x, body.yMax));
-
-                if (major)
-                    GUI.Label(new Rect(x + 2, body.y + 2, 40, 16), t.ToString("0.0") + "s", EditorStyles.miniLabel);
+                return;
             }
-            // 绘制一条线表示当前播放时间_preview.CurrentTime
-            if (_preview != null)
-            {
-                float x = body.x + _preview.CurrentTime * _pixelsPerSecond - _scroll.x;
-                if (x >= body.x && x <= body.xMax)
-                {
-                    // Handles.color = Color.red;
-                    // Handles.DrawLine(new Vector3(x, body.y), new Vector3(x, body.yMax));
-                    var drawRect = new Rect(x, body.y, 2, body.height);
-                    EditorGUI.DrawRect(drawRect, PlayheadColor);
-                    EditorGUIUtility.AddCursorRect(drawRect, MouseCursor.ResizeHorizontal);
-                    var e = Event.current;
-                    if (e.type == EventType.MouseDown && drawRect.Contains(e.mousePosition))
-                    {
-                        onPreviewDraw = true;
-                        e.Use();
-                    }
-                    if (onPreviewDraw)
-                    {
-                        if (e.type == EventType.MouseDrag)
-                        {
-                            float t = (e.mousePosition.x - body.x + _scroll.x) / _pixelsPerSecond;
-                            t = Mathf.Clamp(t, 0f, Mathf.Max(_asset?.duration ?? totalTime, totalTime));
-                            _preview.EvaluateAt(t);
-                            e.Use();
-                        }
-                        else if (e.type == EventType.MouseUp)
-                        {
-                            onPreviewDraw = false;
-                            e.Use();
-                        }
-                    }
 
-                }
+            Undo.PerformUndo();
+            RefreshToolbar();
+        }
+
+        private void PerformRedo()
+        {
+            if (_session == null || _session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            Undo.PerformRedo();
+            RefreshToolbar();
+        }
+
+        private ActAsset CurrentAsset => _session == null ? null : _session.CurrentAsset;
+
+        private void CopySelectedNodes()
+        {
+            var asset = CurrentAsset;
+            if (asset == null || _selection.Count == 0)
+            {
+                ShowTimelineFeedback("没有选中的节点可复制（先单击或框选节点）。", true);
+                return;
+            }
+
+            if (ActNodeClipboard.TryCopyToClipboard(asset, _selection, out var error))
+            {
+                ShowTimelineFeedback("已复制 " + _selection.Count + " 个节点到 Act 剪贴板（Ctrl+V 粘贴，跨 Act 可用；新 id）。", false);
+            }
+            else
+            {
+                ShowTimelineFeedback("复制失败：" + error, true);
             }
         }
 
-        private static GUIStyle s_RedMiniButton;
-        public static GUIStyle GetRedMiniButton()
+        /// <summary>
+        /// 粘贴落点：主选节点所在轨道（无选择时轨道 0）与播放头时间；与现有节点重叠时由粘贴逻辑整组后移，
+        /// 轨道越界钳制到最后一条轨道，保证落点合法。粘贴后选中新节点。
+        /// </summary>
+        private void PasteClipboardAtPlayhead()
         {
-            if (s_RedMiniButton != null) return s_RedMiniButton;
-            s_RedMiniButton = new GUIStyle(EditorStyles.miniButton);
-            // 删除按钮，背景红色
-            // s_RedMiniButton.normal.background = Texture2D.grayTexture;
-            //     s_RedMiniButton.hover.background = Texture2D.redTexture;
-            //     s_RedMiniButton.active.background = Texture2D.redTexture;
-            s_RedMiniButton.normal.textColor = new Color(0.9f, 0.52f, 0.5f);
-            s_RedMiniButton.hover.textColor = Color.white;
-            s_RedMiniButton.active.textColor = Color.white;
-            // s_RedMiniButton.active.textColor = Color.white;
+            var asset = CurrentAsset;
+            if (asset == null)
+            {
+                return;
+            }
 
-            return s_RedMiniButton;
+            if (!ActNodeClipboard.TryLoad(out var payload))
+            {
+                ShowTimelineFeedback("剪贴板为空：先用 Ctrl+C 复制选中的节点。", true);
+                return;
+            }
+
+            var focusTrack = _selection.Count > 0 ? _selectedTrack : 0;
+            if (focusTrack < 0)
+            {
+                focusTrack = 0;
+            }
+
+            if (!ActNodeClipboard.TryPaste(asset, payload, focusTrack, _playheadTime, out var created, out var error))
+            {
+                ShowTimelineFeedback("粘贴失败：" + error, true);
+                return;
+            }
+
+            SelectCreatedNodes(created);
+            _inspectorTimeErrorText = null;
+            RefreshEditor(false, true);
+            var primary = created.Count > 0 ? created[0] : ActNodeRef.None;
+            ShowTimelineFeedback("已粘贴 " + created.Count + " 个节点（新 id）到轨道 " + (primary.TrackIndex + 1) + " · " +
+                                 (primary.TrackIndex >= 0 && primary.TrackIndex < asset.tracks.Count && primary.NodeIndex >= 0 &&
+                                  primary.NodeIndex < asset.tracks[primary.TrackIndex].nodes.Count
+                                     ? asset.tracks[primary.TrackIndex].nodes[primary.NodeIndex].start.ToString("0.00", CultureInfo.InvariantCulture) + " s"
+                                     : "合法位置") + "；重叠已自动后移，可 Ctrl+Z 撤销。", false);
+        }
+
+        private void DuplicateSelectedNodes()
+        {
+            var asset = CurrentAsset;
+            if (asset == null || _selection.Count == 0)
+            {
+                ShowTimelineFeedback("没有选中的节点可创建副本。", true);
+                return;
+            }
+
+            if (!ActNodeClipboard.TryDuplicate(asset, _selection, out var created, out var error))
+            {
+                ShowTimelineFeedback("创建副本失败：" + error, true);
+                return;
+            }
+
+            SelectCreatedNodes(created);
+            _inspectorTimeErrorText = null;
+            RefreshEditor(false, true);
+            ShowTimelineFeedback("已创建 " + created.Count + " 个副本（新 id，排在原选区之后；重叠已自动后移），可 Ctrl+Z 撤销。", false);
+        }
+
+        private void DeleteSelectedNodes()
+        {
+            var asset = CurrentAsset;
+            if (asset == null || _selection.Count == 0)
+            {
+                return;
+            }
+
+            var count = _selection.Count;
+            var removed = ActNodeClipboard.DeleteNodes(asset, _selection, out var error);
+            if (removed <= 0)
+            {
+                ShowTimelineFeedback("删除失败：" + (error ?? "没有可删除的节点"), true);
+                return;
+            }
+
+            ResetSelectionState();
+            _inspectorTimeErrorText = null;
+            RefreshEditor(true, true);
+            ShowTimelineFeedback("已删除 " + removed + " 个节点（可 Ctrl+Z 撤销）。", false);
+        }
+
+        private void SelectAllNodes()
+        {
+            var asset = CurrentAsset;
+            if (asset == null)
+            {
+                return;
+            }
+
+            var all = ActSelectionEdits.OrderedNodeRefs(asset);
+            if (all.Count == 0)
+            {
+                ShowTimelineFeedback("当前 Act 没有节点可选。", false);
+                return;
+            }
+
+            SetSelection(all, all[0], all[0]);
+            ShowTimelineFeedback("已全选 " + all.Count + " 个节点。", false);
+        }
+
+        private void NudgeSelectedNodes(int direction, bool shift)
+        {
+            var asset = CurrentAsset;
+            if (asset == null || _selection.Count == 0)
+            {
+                return;
+            }
+
+            var delta = ActSnapEngine.NudgeDelta(_snapStep, shift, direction);
+            var primary = new ActNodeRef(_selectedTrack, _selectedNode);
+            if (!ActSelectionEdits.IsValid(asset, primary))
+            {
+                primary = _selection[0];
+            }
+
+            if (ActDragEvaluator.TryNudge(asset, _selection, primary, delta, out var error, out var feedback))
+            {
+                _inspectorTimeErrorText = null;
+                RefreshEditor(false, true);
+                var message = "微移 " + (delta > 0f ? "+" : string.Empty) + FormatStep(delta) + " s（步长 " + FormatStep(_snapStep) + " s" +
+                              (shift ? "，Shift ×5" : string.Empty) + "）· 一次撤销";
+                if (!string.IsNullOrEmpty(feedback))
+                {
+                    ShowTimelineWarningFeedback(message + " · " + feedback);
+                }
+                else
+                {
+                    ShowTimelineFeedback(message, false);
+                }
+            }
+            else
+            {
+                ShowTimelineWarningFeedback("未能微移：" + (feedback ?? error ?? "已到合法边界") + "（未修改资产、未登记撤销）");
+            }
+        }
+
+        private void SelectCreatedNodes(List<ActNodeRef> created)
+        {
+            if (created == null || created.Count == 0)
+            {
+                ResetSelectionState();
+                return;
+            }
+
+            SetSelectionInternal(created, created[0], created[0]);
+        }
+
+        private static bool IsTextInputTarget(EventBase evt)
+        {
+            var element = evt.target as VisualElement;
+            while (element != null)
+            {
+                if (element.ClassListContains("unity-text-input") ||
+                    element.ClassListContains("unity-text-field") ||
+                    element.ClassListContains("unity-base-text-field"))
+                {
+                    return true;
+                }
+
+                element = element.parent;
+            }
+
+            return false;
+        }
+
+        private void OnUndoRedoPerformed()
+        {
+            if (_session == null || _overlay == null)
+            {
+                return;
+            }
+
+            CancelTimelineGesture();
+            if (!ReferenceEquals(_boundAsset, _session.CurrentAsset))
+            {
+                _boundAsset = _session.CurrentAsset;
+                ResetSelectionState();
+            }
+
+            HideTrackDeletePrompt();
+            CancelDrag();
+            EnsureSelectionValid();
+            RefreshEditor(true, true);
+            RefreshFileList();
+            RefreshActionStates();
+            ShowTimelineFeedback("已撤销/重做；选择与校验已刷新。", false);
+        }
+
+        private void OnPreviewClicked()
+        {
+            // 工具条上的入口统一为真正的播放入口（保留 Error 门禁语义）；完整预览控制条在 BuildPreviewBar。
+            OnPreviewPlayClicked();
+        }
+
+        private void BuildUi()
+        {
+            rootVisualElement.Clear();
+            EditorUIStyle.ApplyRoot(rootVisualElement);
+            rootVisualElement.style.minWidth = 0f;
+            rootVisualElement.style.minHeight = 0f;
+            rootVisualElement.style.position = Position.Relative;
+            rootVisualElement.RegisterCallback<GeometryChangedEvent>(OnRootGeometryChanged);
+            FitRootToHost();
+
+            rootVisualElement.Add(BuildToolbar());
+            _validationDetails = BuildValidationDetails();
+            rootVisualElement.Add(_validationDetails);
+            rootVisualElement.Add(BuildPreviewBar());
+
+            var body = new VisualElement();
+            body.name = "ActEditorBody";
+            body.style.flexDirection = FlexDirection.Row;
+            body.style.flexGrow = 1f;
+            body.style.flexShrink = 1f;
+            body.style.minHeight = 0f;
+            rootVisualElement.Add(body);
+
+            var leftColumn = new VisualElement();
+            leftColumn.name = "ActLeftColumn";
+            leftColumn.style.width = SidebarWidth;
+            leftColumn.style.minWidth = 280f;
+            leftColumn.style.flexShrink = 0f;
+            leftColumn.style.flexDirection = FlexDirection.Column;
+            leftColumn.style.minHeight = 0f;
+            leftColumn.Add(BuildSidebar());
+            leftColumn.Add(BuildNodeLibrary());
+            body.Add(leftColumn);
+
+            body.Add(BuildTimeline());
+            var rightColumn = new VisualElement();
+            rightColumn.name = "ActRightColumn";
+            rightColumn.style.width = InspectorWidth;
+            rightColumn.style.minWidth = 270f;
+            rightColumn.style.flexShrink = 0f;
+            rightColumn.style.flexDirection = FlexDirection.Column;
+            rightColumn.style.minHeight = 0f;
+            rightColumn.Add(BuildPreviewPanel());
+            rightColumn.Add(BuildInspector());
+            body.Add(rightColumn);
+
+            _overlay = new VisualElement();
+            _overlay.name = "ActEditorOverlay";
+            _overlay.pickingMode = PickingMode.Ignore;
+            _overlay.style.position = Position.Absolute;
+            _overlay.style.left = 0f;
+            _overlay.style.top = 0f;
+            _overlay.style.right = 0f;
+            _overlay.style.bottom = 0f;
+            rootVisualElement.Add(_overlay);
+
+            rootVisualElement.RegisterCallback<PointerMoveEvent>(OnRootPointerMove);
+            rootVisualElement.RegisterCallback<PointerUpEvent>(OnRootPointerUp);
+            rootVisualElement.RegisterCallback<PointerLeaveEvent>(OnRootPointerLeave);
+            rootVisualElement.RegisterCallback<AttachToPanelEvent>(OnRootAttachedToPanel);
+            rootVisualElement.RegisterCallback<DetachFromPanelEvent>(OnRootDetachedFromPanel);
+            if (rootVisualElement.panel != null)
+            {
+                HookPanelKeys(rootVisualElement.panel);
+            }
+
+            RegisterTimelineCallbacks();
+            RefreshNodeLibrary();
+        }
+
+        /// <summary>
+        /// 把根容器高度固定为宿主面板的可用高度：UI Toolkit 的根容器默认为内容撑高，轨道很多时时间轴
+        /// ScrollView 会把窗口撑出可视区，导致纵向滚动与底部工具栏被裁掉。改为在几何变化时按父容器
+        /// 的高度减去顶部偏移（停靠标签栏）重设根高度，保证内容只在 ScrollView 内滚动。
+        /// </summary>
+        private void FitRootToHost()
+        {
+            var root = rootVisualElement;
+            var parent = root == null ? null : root.parent;
+            if (parent == null)
+            {
+                return;
+            }
+
+            var hostHeight = parent.layout.height;
+            if (!(hostHeight > 0f))
+            {
+                return;
+            }
+
+            var target = hostHeight - root.layout.y;
+            if (target < 200f)
+            {
+                target = hostHeight;
+            }
+
+            if (Mathf.Abs(root.style.height.value.value - target) > 0.5f || root.style.height.keyword == StyleKeyword.Null)
+            {
+                root.style.height = target;
+            }
+        }
+
+        private void OnRootGeometryChanged(GeometryChangedEvent evt)
+        {
+            FitRootToHost();
+        }
+
+        private void OnRootAttachedToPanel(AttachToPanelEvent evt)
+        {
+            HookPanelKeys(evt.destinationPanel);
+        }
+
+        private void OnRootDetachedFromPanel(DetachFromPanelEvent evt)
+        {
+            UnhookPanelKeys();
+        }
+
+        /// <summary>
+        /// 面板级冒泡/涓滴键盘钩子：窗口没有聚焦任何控件时，键事件的目标是面板根而不是窗口根，
+        /// 因此把 Esc / Ctrl+S 钩在面板 visualTree 的涓滴阶段，确保任何焦点状态下都能收到。
+        /// </summary>
+        private void HookPanelKeys(IPanel panel)
+        {
+            var target = panel == null ? null : panel.visualTree;
+            if (target == null || ReferenceEquals(target, _keyTarget))
+            {
+                return;
+            }
+
+            UnhookPanelKeys();
+            _keyTarget = target;
+            _keyTarget.RegisterCallback<KeyDownEvent>(OnRootKeyDown, TrickleDown.TrickleDown);
+        }
+
+        private void UnhookPanelKeys()
+        {
+            if (_keyTarget != null)
+            {
+                _keyTarget.UnregisterCallback<KeyDownEvent>(OnRootKeyDown, TrickleDown.TrickleDown);
+                _keyTarget = null;
+            }
+        }
+
+        private VisualElement BuildToolbar()
+        {
+            var toolbar = new VisualElement();
+            toolbar.name = "ActToolbar";
+            toolbar.style.flexDirection = FlexDirection.Row;
+            toolbar.style.alignItems = Align.Center;
+            toolbar.style.flexShrink = 0f;
+            toolbar.style.minHeight = 34f;
+            toolbar.style.paddingLeft = 10f;
+            toolbar.style.paddingRight = 10f;
+            toolbar.style.paddingTop = 4f;
+            toolbar.style.paddingBottom = 4f;
+            toolbar.style.marginBottom = 6f;
+            toolbar.style.backgroundColor = PanelColor;
+            toolbar.style.borderTopLeftRadius = 4f;
+            toolbar.style.borderTopRightRadius = 4f;
+            toolbar.style.borderBottomLeftRadius = 4f;
+            toolbar.style.borderBottomRightRadius = 4f;
+            AddBorder(toolbar, SeparatorColor);
+
+            var title = new Label("Act Editor");
+            title.style.fontSize = 16f;
+            title.style.unityFontStyleAndWeight = FontStyle.Bold;
+            title.style.color = TitleColor;
+            toolbar.Add(title);
+
+            var badge = new Label("UI TOOLKIT");
+            badge.style.fontSize = 9f;
+            badge.style.letterSpacing = 1f;
+            badge.style.color = AccentColor;
+            badge.style.marginLeft = 8f;
+            toolbar.Add(badge);
+
+            _toolbarActName = new Label("未打开 Act");
+            _toolbarActName.name = "ActToolbarName";
+            _toolbarActName.style.fontSize = 13f;
+            _toolbarActName.style.unityFontStyleAndWeight = FontStyle.Bold;
+            _toolbarActName.style.color = TitleColor;
+            _toolbarActName.style.marginLeft = 18f;
+            _toolbarActName.style.overflow = Overflow.Hidden;
+            _toolbarActName.style.textOverflow = TextOverflow.Ellipsis;
+            _toolbarActName.style.maxWidth = 300f;
+            toolbar.Add(_toolbarActName);
+
+            _toolbarDirtyLabel = new Label();
+            _toolbarDirtyLabel.name = "ActDirtyLabel";
+            _toolbarDirtyLabel.style.fontSize = 10f;
+            _toolbarDirtyLabel.style.marginLeft = 8f;
+            toolbar.Add(_toolbarDirtyLabel);
+
+            _saveButton = new Button(SaveCurrentAsset) { text = "保存", name = "ActSaveButton", tooltip = "保存当前 Act 资产（Ctrl+S 也可保存）" };
+            StyleSmallButton(_saveButton);
+            _saveButton.style.marginLeft = 10f;
+            toolbar.Add(_saveButton);
+
+            _undoButton = new Button(() => { Undo.PerformUndo(); RefreshToolbar(); })
+            {
+                text = "撤销", name = "ActUndoButton", tooltip = "撤销上一次资产修改（Ctrl+Z）"
+            };
+            StyleSmallButton(_undoButton);
+            toolbar.Add(_undoButton);
+
+            _redoButton = new Button(() => { Undo.PerformRedo(); RefreshToolbar(); })
+            {
+                text = "重做", name = "ActRedoButton", tooltip = "重做上一次撤销（Ctrl+Y / Ctrl+Shift+Z）"
+            };
+            StyleSmallButton(_redoButton);
+            toolbar.Add(_redoButton);
+
+            var spacer = new VisualElement();
+            spacer.style.flexGrow = 1f;
+            toolbar.Add(spacer);
+
+            _validationButton = new Button(ToggleValidationDetails) { name = "ActValidationSummary" };
+            _validationButton.style.fontSize = 11f;
+            _validationButton.style.marginLeft = 0f;
+            _validationButton.style.marginRight = 0f;
+            _validationButton.style.marginTop = 0f;
+            _validationButton.style.marginBottom = 0f;
+            _validationButton.style.paddingLeft = 10f;
+            _validationButton.style.paddingRight = 10f;
+            _validationButton.style.paddingTop = 3f;
+            _validationButton.style.paddingBottom = 3f;
+            _validationButton.tooltip = "校验摘要：点击展开或收起 Error / Warning 详情";
+            toolbar.Add(_validationButton);
+
+            return toolbar;
+        }
+
+        private ScrollView BuildValidationDetails()
+        {
+            var details = new ScrollView(ScrollViewMode.Vertical);
+            details.name = "ActValidationDetails";
+            details.style.flexShrink = 0f;
+            details.style.maxHeight = 92f;
+            details.style.marginBottom = 6f;
+            details.style.paddingLeft = 8f;
+            details.style.paddingRight = 8f;
+            details.style.paddingTop = 4f;
+            details.style.paddingBottom = 4f;
+            details.style.backgroundColor = new Color(0.11f, 0.12f, 0.145f, 1f);
+            AddBorder(details, SeparatorColor);
+            details.style.display = DisplayStyle.None;
+            return details;
+        }
+
+        private VisualElement BuildSidebar()
+        {
+            var panel = new VisualElement();
+            panel.name = "ActFilePanel";
+            panel.style.flexGrow = 1f;
+            panel.style.minHeight = 0f;
+            panel.style.flexShrink = 1f;
+            panel.style.flexDirection = FlexDirection.Column;
+            panel.style.paddingLeft = 10f;
+            panel.style.paddingRight = 10f;
+            panel.style.paddingTop = 8f;
+            panel.style.paddingBottom = 8f;
+            panel.style.marginBottom = 8f;
+            panel.style.backgroundColor = PanelColor;
+            panel.style.borderTopLeftRadius = 4f;
+            panel.style.borderTopRightRadius = 4f;
+            panel.style.borderBottomLeftRadius = 4f;
+            panel.style.borderBottomRightRadius = 4f;
+            AddBorder(panel, SeparatorColor);
+
+            var heading = new VisualElement();
+            heading.style.flexDirection = FlexDirection.Row;
+            heading.style.alignItems = Align.Center;
+            heading.style.marginBottom = 6f;
+            var headingLabel = new Label("ACT 文件");
+            headingLabel.style.fontSize = 11f;
+            headingLabel.style.letterSpacing = 1f;
+            headingLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
+            headingLabel.style.color = MutedColor;
+            heading.Add(headingLabel);
+            var headingSpacer = new VisualElement();
+            headingSpacer.style.flexGrow = 1f;
+            heading.Add(headingSpacer);
+            _countLabel = new Label();
+            _countLabel.name = "ActCountLabel";
+            _countLabel.style.fontSize = 10f;
+            _countLabel.style.color = MutedColor;
+            heading.Add(_countLabel);
+            panel.Add(heading);
+
+            var rootCaption = new Label("扫描根目录");
+            rootCaption.style.fontSize = 10f;
+            rootCaption.style.color = MutedColor;
+            rootCaption.style.marginBottom = 3f;
+            panel.Add(rootCaption);
+
+            var rootRow = new VisualElement();
+            rootRow.style.flexDirection = FlexDirection.Row;
+            rootRow.style.alignItems = Align.Center;
+            panel.Add(rootRow);
+
+            _rootField = new TextField();
+            _rootField.name = "ActRootField";
+            _rootField.SetValueWithoutNotify(_session.RootDirectory);
+            _rootField.tooltip = "Act 资产扫描根目录：必须在 Assets/ 内；切换根目录只重新扫描，不移动既有资产。";
+            _rootField.style.flexGrow = 1f;
+            _rootField.style.marginRight = 4f;
+            _rootField.style.marginTop = 0f;
+            _rootField.style.marginBottom = 0f;
+            _rootField.RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    ApplyRootDirectory();
+                    evt.StopPropagation();
+                }
+            });
+            rootRow.Add(_rootField);
+
+            var applyButton = new Button(ApplyRootDirectory) { text = "应用", name = "ActApplyRootButton" };
+            applyButton.style.width = 46f;
+            applyButton.style.marginLeft = 0f;
+            applyButton.style.marginRight = 0f;
+            applyButton.style.marginTop = 0f;
+            applyButton.style.marginBottom = 0f;
+            applyButton.style.fontSize = 11f;
+            applyButton.tooltip = "校验并立即保存根目录设置";
+            rootRow.Add(applyButton);
+
+            _rootError = new Label();
+            _rootError.name = "ActRootError";
+            _rootError.style.fontSize = 10f;
+            _rootError.style.color = DangerColor;
+            _rootError.style.whiteSpace = WhiteSpace.Normal;
+            _rootError.style.marginTop = 3f;
+            _rootError.style.marginBottom = 3f;
+            _rootError.style.display = DisplayStyle.None;
+            panel.Add(_rootError);
+
+            var searchCaptionRow = new VisualElement();
+            searchCaptionRow.style.flexDirection = FlexDirection.Row;
+            searchCaptionRow.style.alignItems = Align.Center;
+            searchCaptionRow.style.marginTop = 4f;
+            searchCaptionRow.style.marginBottom = 3f;
+            var searchCaption = new Label("搜索");
+            searchCaption.style.fontSize = 10f;
+            searchCaption.style.color = MutedColor;
+            searchCaptionRow.Add(searchCaption);
+            var searchSpacer = new VisualElement();
+            searchSpacer.style.flexGrow = 1f;
+            searchCaptionRow.Add(searchSpacer);
+            var searchHint = new Label("按名称 · 忽略大小写");
+            searchHint.style.fontSize = 9f;
+            searchHint.style.color = new Color(0.5f, 0.55f, 0.62f, 1f);
+            searchCaptionRow.Add(searchHint);
+            panel.Add(searchCaptionRow);
+
+            _searchField = new ToolbarSearchField();
+            _searchField.name = "ActSearchField";
+            _searchField.tooltip = "输入时立即按 Act 名称做不区分大小写的子串过滤（只过滤缓存，不扫描磁盘）";
+            _searchField.style.flexGrow = 0f;
+            _searchField.style.alignSelf = Align.Stretch;
+            _searchField.style.marginLeft = 0f;
+            _searchField.style.marginRight = 0f;
+            _searchField.style.marginTop = 0f;
+            _searchField.style.marginBottom = 4f;
+            _searchField.RegisterValueChangedCallback(OnSearchValueChanged);
+            panel.Add(_searchField);
+
+            _listScroll = new ScrollView(ScrollViewMode.Vertical);
+            _listScroll.name = "ActFileList";
+            _listScroll.style.flexGrow = 1f;
+            _listScroll.style.minHeight = 64f;
+            _listScroll.style.backgroundColor = ListColor;
+            _listScroll.style.borderTopLeftRadius = 3f;
+            _listScroll.style.borderTopRightRadius = 3f;
+            _listScroll.style.borderBottomLeftRadius = 3f;
+            _listScroll.style.borderBottomRightRadius = 3f;
+            AddBorder(_listScroll, new Color(0.27f, 0.3f, 0.35f, 0.7f));
+            _listScroll.style.paddingLeft = 4f;
+            _listScroll.style.paddingRight = 4f;
+            _listScroll.style.paddingTop = 4f;
+            _listScroll.style.paddingBottom = 4f;
+            panel.Add(_listScroll);
+
+            var actions = new VisualElement();
+            actions.style.flexDirection = FlexDirection.Row;
+            actions.style.flexWrap = Wrap.Wrap;
+            actions.style.marginTop = 6f;
+            panel.Add(actions);
+
+            var createButton = MakeActionButton("新建", "ActCreateButton", OnCreateClicked);
+            createButton.tooltip = "在配置根目录内新建 Act（自动取唯一名称，新建根目录不存在时自动创建）";
+            actions.Add(createButton);
+            _duplicateButton = MakeActionButton("复制", "ActDuplicateButton", OnDuplicateClicked);
+            _duplicateButton.tooltip = "复制当前 Act 为独立资产，所有节点获得新的 id";
+            actions.Add(_duplicateButton);
+            _renameButton = MakeActionButton("重命名", "ActRenameButton", OnRenameClicked);
+            _renameButton.tooltip = "重命名当前 Act 资产文件（不改变节点 id）";
+            actions.Add(_renameButton);
+            _deleteButton = MakeActionButton("删除", "ActDeleteButton", OnDeleteClicked);
+            _deleteButton.tooltip = "确认后删除当前 Act 资产";
+            actions.Add(_deleteButton);
+            _pingButton = MakeActionButton("定位", "ActPingButton", OnPingClicked);
+            _pingButton.tooltip = "在 Project 窗口定位当前 Act 资产";
+            actions.Add(_pingButton);
+
+            _renameRow = new VisualElement();
+            _renameRow.name = "ActRenameRow";
+            _renameRow.style.flexDirection = FlexDirection.Row;
+            _renameRow.style.alignItems = Align.Center;
+            _renameRow.style.marginTop = 6f;
+            _renameRow.style.display = DisplayStyle.None;
+            panel.Add(_renameRow);
+
+            _renameField = new TextField();
+            _renameField.name = "ActRenameField";
+            _renameField.style.flexGrow = 1f;
+            _renameField.style.marginTop = 0f;
+            _renameField.style.marginBottom = 0f;
+            _renameField.style.marginRight = 4f;
+            _renameField.RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    ConfirmRename();
+                    evt.StopPropagation();
+                }
+                else if (evt.keyCode == KeyCode.Escape)
+                {
+                    CancelRename();
+                    evt.StopPropagation();
+                }
+            });
+            _renameRow.Add(_renameField);
+            var confirmRenameButton = new Button(ConfirmRename) { text = "确认", name = "ActConfirmRenameButton" };
+            StyleSmallButton(confirmRenameButton);
+            confirmRenameButton.style.width = 42f;
+            _renameRow.Add(confirmRenameButton);
+            var cancelRenameButton = new Button(CancelRename) { text = "取消", name = "ActCancelRenameButton" };
+            StyleSmallButton(cancelRenameButton);
+            cancelRenameButton.style.marginLeft = 2f;
+            cancelRenameButton.style.width = 42f;
+            _renameRow.Add(cancelRenameButton);
+
+            _feedbackLabel = new Label();
+            _feedbackLabel.name = "ActFeedbackLabel";
+            _feedbackLabel.style.fontSize = 10f;
+            _feedbackLabel.style.color = MutedColor;
+            _feedbackLabel.style.whiteSpace = WhiteSpace.Normal;
+            _feedbackLabel.style.marginTop = 6f;
+            panel.Add(_feedbackLabel);
+
+            return panel;
+        }
+
+        private static Button MakeActionButton(string text, string name, Action action)
+        {
+            var button = new Button(action) { text = text, name = name };
+            StyleSmallButton(button);
+            return button;
+        }
+
+        private static void StyleSmallButton(Button button)
+        {
+            button.style.fontSize = 11f;
+            button.style.marginLeft = 0f;
+            button.style.marginRight = 3f;
+            button.style.marginTop = 0f;
+            button.style.marginBottom = 3f;
+            button.style.paddingLeft = 8f;
+            button.style.paddingRight = 8f;
+            button.style.paddingTop = 3f;
+            button.style.paddingBottom = 3f;
+        }
+
+        private static void AddBorder(VisualElement element, Color color)
+        {
+            element.style.borderTopWidth = 1f;
+            element.style.borderBottomWidth = 1f;
+            element.style.borderLeftWidth = 1f;
+            element.style.borderRightWidth = 1f;
+            element.style.borderTopColor = color;
+            element.style.borderBottomColor = color;
+            element.style.borderLeftColor = color;
+            element.style.borderRightColor = color;
+        }
+
+        private void OnSearchValueChanged(ChangeEvent<string> evt)
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            _session.SearchText = evt.newValue ?? string.Empty;
+            RefreshFileList();
+        }
+
+        private void ApplyRootDirectory()
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            var input = _rootField.value;
+            if (_session.TrySetRootDirectory(input, out var error))
+            {
+                _rootField.SetValueWithoutNotify(_session.RootDirectory);
+                _rootError.style.display = DisplayStyle.None;
+                _rootError.text = string.Empty;
+                HideRename();
+                ShowFeedback("扫描根目录已更新并保存：" + _session.RootDirectory, false);
+                RefreshAll();
+            }
+            else
+            {
+                _rootError.text = error;
+                _rootError.style.display = DisplayStyle.Flex;
+                ShowFeedback("根目录未修改，仍使用：" + _session.RootDirectory, true);
+            }
+        }
+
+        private void OnCreateClicked()
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            HideRename();
+            if (_session.TryCreateNew(out var error))
+            {
+                ShowFeedback("已新建并打开：" + _session.CurrentAssetPath, false);
+                RefreshAll();
+            }
+            else
+            {
+                ShowFeedback(error, true);
+            }
+        }
+
+        private void OnDuplicateClicked()
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            HideRename();
+            if (_session.TryDuplicateCurrent(out var error))
+            {
+                ShowFeedback("已复制并打开：" + _session.CurrentAssetPath, false);
+                RefreshAll();
+            }
+            else
+            {
+                ShowFeedback(error, true);
+            }
+        }
+
+        private void OnRenameClicked()
+        {
+            if (_session == null || _session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            _renameRow.style.display = DisplayStyle.Flex;
+            var currentName = Path.GetFileNameWithoutExtension(_session.CurrentAssetPath);
+            _renameField.SetValueWithoutNotify(currentName);
+            _renameField.Focus();
+        }
+
+        private void ConfirmRename()
+        {
+            if (_session == null)
+            {
+                return;
+            }
+
+            if (_session.TryRenameCurrent(_renameField.value, out var error))
+            {
+                HideRename();
+                _renameField.SetValueWithoutNotify(string.Empty);
+                ShowFeedback("已重命名为：" + _session.CurrentAssetPath, false);
+                RefreshAll();
+            }
+            else
+            {
+                _renameRow.style.display = DisplayStyle.Flex;
+                ShowFeedback(error, true);
+            }
+        }
+
+        private void CancelRename()
+        {
+            HideRename();
+            _renameField.SetValueWithoutNotify(string.Empty);
+            ShowFeedback(string.Empty, false);
+        }
+
+        private void HideRename()
+        {
+            if (_renameRow != null)
+            {
+                _renameRow.style.display = DisplayStyle.None;
+            }
+        }
+
+        private void OnDeleteClicked()
+        {
+            if (_session == null || _session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            var path = _session.CurrentAssetPath;
+            var name = Path.GetFileNameWithoutExtension(path);
+            var confirmed = EditorUtility.DisplayDialog("删除 Act",
+                "确定要删除 Act「" + name + "」吗？\n将删除资产文件：" + path + "\n此操作不能撤销。",
+                "删除", "取消");
+            if (!confirmed)
+            {
+                ShowFeedback("已取消删除。", false);
+                return;
+            }
+
+            HideRename();
+            if (_session.TryDeleteCurrent(out var error))
+            {
+                ShowFeedback("已删除：" + path, false);
+                RefreshAll();
+            }
+            else
+            {
+                ShowFeedback(error, true);
+            }
+        }
+
+        private void OnPingClicked()
+        {
+            if (_session == null || _session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            if (_session.PingCurrent())
+            {
+                ShowFeedback("已在 Project 窗口定位：" + _session.CurrentAssetPath, false);
+            }
+            else
+            {
+                ShowFeedback("在当前扫描目录中找不到此 Act 资产。", true);
+            }
+        }
+
+        private void ShowFeedback(string message, bool isError)
+        {
+            if (_feedbackLabel == null)
+            {
+                return;
+            }
+
+            _feedbackLabel.text = message ?? string.Empty;
+            _feedbackLabel.style.color = isError ? DangerColor : MutedColor;
+        }
+
+        private void RefreshAll()
+        {
+            if (_session == null || _listScroll == null)
+            {
+                return;
+            }
+
+            RefreshFileList();
+            RefreshActionStates();
+
+            var asset = _session.CurrentAsset;
+            if (!ReferenceEquals(_boundAsset, asset))
+            {
+                _boundAsset = asset;
+                CancelTimelineGesture();
+                ResetSelectionState();
+                _pendingDeleteTrack = -1;
+                _playheadTime = 0f;
+                HideTrackDeletePrompt();
+                CancelDrag();
+                ResetTimelineScroll();
+            }
+
+            RefreshEditor(true, true);
+            RefreshNodeLibraryFeedback();
+        }
+
+        /// <summary>
+        /// 统一刷新入口：清理失效选择、重算校验、更新工具条/时间轴（可重建轨道头）并在需要时重建属性面板。
+        /// 字段编辑等不需要重建属性面板的路径传 <c>rebuildInspector=false</c>，避免打断输入焦点。
+        /// </summary>
+        private void RefreshEditor(bool rebuildHeaders, bool rebuildInspector)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            _boundAsset = asset;
+            EnsureSelectionValid();
+            // 先校验再更新工具条，保证预览门禁与摘要使用当前问题的 Error/Warning 数量。
+            RefreshValidation();
+            SyncPreviewAsset();
+            RefreshToolbar();
+            RefreshTimeline(rebuildHeaders);
+            if (rebuildInspector)
+            {
+                RefreshInspector();
+            }
+
+            RefreshTimelineFooter();
+        }
+
+        private void RefreshFileList()
+        {
+            var entries = _session.VisibleEntries;
+            var allCount = _session.AllEntries.Count;
+            var query = (_session.SearchText ?? string.Empty).Trim();
+            _countLabel.text = query.Length == 0 ? allCount + " 个" : entries.Count + " / " + allCount + " 个";
+
+            var content = _listScroll.contentContainer;
+            content.Clear();
+
+            if (entries.Count == 0)
+            {
+                var empty = new Label(BuildEmptyListMessage(query, allCount));
+                empty.name = "ActListEmptyState";
+                empty.style.fontSize = 11f;
+                empty.style.color = MutedColor;
+                empty.style.whiteSpace = WhiteSpace.Normal;
+                empty.style.unityTextAlign = TextAnchor.MiddleCenter;
+                empty.style.marginTop = 20f;
+                empty.style.marginBottom = 20f;
+                empty.style.marginLeft = 10f;
+                empty.style.marginRight = 10f;
+                content.Add(empty);
+            }
+            else
+            {
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    content.Add(BuildFileRow(entries[i]));
+                }
+            }
+
+            if (_searchField != null && _searchField.value != _session.SearchText)
+            {
+                _searchField.SetValueWithoutNotify(_session.SearchText);
+            }
+        }
+
+        private string BuildEmptyListMessage(string query, int allCount)
+        {
+            if (query.Length > 0)
+            {
+                return "没有名称匹配“" + query + "”的 Act。\n试试清空搜索，或检查扫描根目录是否正确。";
+            }
+
+            if (allCount > 0)
+            {
+                return "当前搜索下没有可显示的 Act。";
+            }
+
+            return "此目录下还没有 Act。\n点击下方「新建」创建第一个 Act（会自动创建缺失的根目录）。";
+        }
+
+        private VisualElement BuildFileRow(ActCatalogEntry entry)
+        {
+            var row = new VisualElement();
+            row.name = "ActFileRow_" + entry.Name;
+            row.tooltip = entry.AssetPath;
+            row.style.paddingLeft = 8f;
+            row.style.paddingRight = 8f;
+            row.style.paddingTop = 4f;
+            row.style.paddingBottom = 4f;
+            row.style.marginBottom = 2f;
+            row.style.flexDirection = FlexDirection.Column;
+            row.style.borderTopLeftRadius = 3f;
+            row.style.borderTopRightRadius = 3f;
+            row.style.borderBottomLeftRadius = 3f;
+            row.style.borderBottomRightRadius = 3f;
+
+            var selected = string.Equals(entry.AssetPath, _session.CurrentAssetPath, StringComparison.Ordinal);
+            row.style.backgroundColor = selected ? RowSelectedColor : RowColor;
+            if (selected)
+            {
+                row.style.borderLeftWidth = 2f;
+                row.style.borderLeftColor = AccentColor;
+            }
+
+            var name = new Label(entry.Name);
+            name.style.fontSize = 12f;
+            name.style.unityFontStyleAndWeight = FontStyle.Bold;
+            name.style.color = selected ? Color.white : TitleColor;
+            name.style.overflow = Overflow.Hidden;
+            name.style.textOverflow = TextOverflow.Ellipsis;
+            row.Add(name);
+
+            var pathLabel = new Label(entry.RelativePath);
+            pathLabel.style.fontSize = 9f;
+            pathLabel.style.color = selected ? new Color(0.85f, 0.92f, 1f, 0.95f) : MutedColor;
+            pathLabel.style.overflow = Overflow.Hidden;
+            pathLabel.style.textOverflow = TextOverflow.Ellipsis;
+            row.Add(pathLabel);
+
+            row.RegisterCallback<MouseEnterEvent>(_ =>
+            {
+                if (!string.Equals(entry.AssetPath, _session?.CurrentAssetPath, StringComparison.Ordinal))
+                {
+                    row.style.backgroundColor = RowHoverColor;
+                }
+            });
+            row.RegisterCallback<MouseLeaveEvent>(_ =>
+            {
+                var isSelected = string.Equals(entry.AssetPath, _session?.CurrentAssetPath, StringComparison.Ordinal);
+                row.style.backgroundColor = isSelected ? RowSelectedColor : RowColor;
+            });
+            row.AddManipulator(new Clickable(() =>
+            {
+                if (_session == null)
+                {
+                    return;
+                }
+
+                if (_session.Open(entry))
+                {
+                    HideRename();
+                    ShowFeedback("已打开：" + entry.AssetPath, false);
+                    RefreshAll();
+                }
+            }));
+
+            return row;
+        }
+
+        private void RefreshActionStates()
+        {
+            var hasCurrent = _session != null && _session.CurrentAsset != null;
+            _duplicateButton.SetEnabled(hasCurrent);
+            _renameButton.SetEnabled(hasCurrent);
+            _deleteButton.SetEnabled(hasCurrent);
+            _pingButton.SetEnabled(hasCurrent);
+            if (!hasCurrent)
+            {
+                HideRename();
+            }
+        }
+
+        private void RefreshToolbar()
+        {
+            if (_toolbarActName == null)
+            {
+                return;
+            }
+
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null)
+            {
+                _toolbarActName.text = "未打开 Act";
+                _toolbarActName.tooltip = string.Empty;
+                _toolbarDirtyLabel.text = string.Empty;
+            }
+            else
+            {
+                _toolbarActName.text = asset.name;
+                _toolbarActName.tooltip = _session.CurrentAssetPath;
+                var dirty = EditorUtility.IsDirty(asset);
+                _toolbarDirtyLabel.text = dirty ? "● 未保存" : "已保存";
+                _toolbarDirtyLabel.style.color = dirty ? WarningColor : SuccessColor;
+            }
+
+            _saveButton.SetEnabled(asset != null);
+            _undoButton.SetEnabled(asset != null);
+            _redoButton.SetEnabled(asset != null);
+            RefreshPreviewGate();
+        }
+
+        private void SaveCurrentAsset()
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null)
+            {
+                return;
+            }
+
+            AssetDatabase.SaveAssetIfDirty(asset);
+            ShowFeedback("已保存：" + _session.CurrentAssetPath, false);
+            ShowTimelineFeedback("已保存 Act（脏标记已清除）。", false);
+            RefreshToolbar();
+            RefreshTimelineFooter();
+        }
+
+        private void ToggleValidationDetails()
+        {
+            _validationDetailsOpen = !_validationDetailsOpen;
+            RefreshValidationSummary();
+            RefreshValidationDetails();
+        }
+
+        private void RefreshValidation()
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            _problems = ActValidator.Validate(asset, null);
+            if (_timelineCanvas != null)
+            {
+                _timelineCanvas.SetErrorNodes(_problems);
+            }
+
+            RefreshValidationSummary();
+            RefreshValidationDetails();
+            RefreshPreviewGate();
+            RefreshInspectorMessages();
+            RefreshInspectorTimeProblem();
+            RefreshTimelineFooter();
+        }
+
+        private void RefreshValidationSummary()
+        {
+            if (_validationButton == null)
+            {
+                return;
+            }
+
+            if (_session == null || _session.CurrentAsset == null)
+            {
+                _validationButton.text = "校验：未打开 Act";
+                _validationButton.style.color = MutedColor;
+                return;
+            }
+
+            var errors = 0;
+            var warnings = 0;
+            for (var i = 0; i < _problems.Count; i++)
+            {
+                if (_problems[i].IsError)
+                {
+                    errors++;
+                }
+                else
+                {
+                    warnings++;
+                }
+            }
+
+            if (errors == 0 && warnings == 0)
+            {
+                _validationButton.text = "✓ 校验通过 · 0 Error · 0 Warning";
+                _validationButton.style.color = SuccessColor;
+            }
+            else
+            {
+                var arrow = _validationDetailsOpen ? "  ▴" : "  ▾";
+                _validationButton.text = (errors > 0 ? "✗ " : "⚠ ") + errors + " Error · " + warnings + " Warning" + arrow;
+                _validationButton.style.color = errors > 0 ? DangerColor : WarningColor;
+            }
+        }
+
+        private void RefreshValidationDetails()
+        {
+            if (_validationDetails == null)
+            {
+                return;
+            }
+
+            var content = _validationDetails.contentContainer;
+            content.Clear();
+            var show = _session != null && _session.CurrentAsset != null && _problems.Count > 0 && _validationDetailsOpen;
+            _validationDetails.style.display = show ? DisplayStyle.Flex : DisplayStyle.None;
+            if (!show)
+            {
+                return;
+            }
+
+            for (var i = 0; i < _problems.Count; i++)
+            {
+                var problem = _problems[i];
+                var row = new VisualElement();
+                row.name = "ActValidationRow_" + i;
+                row.style.flexDirection = FlexDirection.Row;
+                row.style.alignItems = Align.Center;
+                row.style.paddingTop = 2f;
+                row.style.paddingBottom = 2f;
+                row.style.paddingLeft = 4f;
+                row.style.paddingRight = 4f;
+
+                var label = new Label(ActEditorValidation.FormatLine(problem));
+                label.style.fontSize = 11f;
+                label.style.color = problem.IsError ? DangerColor : WarningColor;
+                label.style.whiteSpace = WhiteSpace.Normal;
+                row.Add(label);
+
+                if (problem.TrackIndex >= 0 && problem.NodeIndex >= 0)
+                {
+                    row.tooltip = "点击定位到该节点（选中并滚动可见）";
+                    var reference = new ActNodeRef(problem.TrackIndex, problem.NodeIndex);
+                    row.AddManipulator(new Clickable(() => RevealNode(reference)));
+                }
+                else if (problem.TrackIndex >= 0)
+                {
+                    row.tooltip = "点击滚动到该轨道";
+                    var trackIndex = problem.TrackIndex;
+                    row.AddManipulator(new Clickable(() => EnsureTrackVisible(trackIndex)));
+                }
+
+                content.Add(row);
+            }
+        }
+
+        // ------------------------------------------------------------------ selection model
+
+        /// <summary>当前选择中是否包含该节点。Whether the node is part of the multi-selection.</summary>
+        private bool IsSelected(ActNodeRef reference)
+        {
+            return ActSelectionEdits.Contains(_selection, reference);
+        }
+
+        /// <summary>清理失效/重复引用，并同步主选节点（_selectedTrack/_selectedNode）与锚点。</summary>
+        private void EnsureSelectionValid()
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null)
+            {
+                ResetSelectionState();
+                return;
+            }
+
+            for (var i = _selection.Count - 1; i >= 0; i--)
+            {
+                var reference = _selection[i];
+                var sameNode = ActSelectionEdits.TryGetNode(asset, reference, out var node) && node != null;
+                if (sameNode && i < _selectedIds.Count && !string.IsNullOrEmpty(_selectedIds[i]) &&
+                    !string.Equals(node.id, _selectedIds[i], StringComparison.Ordinal))
+                {
+                    sameNode = false; // 撤销/重做后该下标已是另一个节点 → 视为失效选择并清理。
+                }
+
+                if (!sameNode)
+                {
+                    _selection.RemoveAt(i);
+                    if (i < _selectedIds.Count)
+                    {
+                        _selectedIds.RemoveAt(i);
+                    }
+
+                    continue;
+                }
+
+                for (var j = 0; j < i; j++)
+                {
+                    if (_selection[j] == reference)
+                    {
+                        _selection.RemoveAt(i);
+                        if (i < _selectedIds.Count)
+                        {
+                            _selectedIds.RemoveAt(i);
+                        }
+
+                        break;
+                    }
+                }
+            }
+
+            CaptureSelectedIds();
+            var primary = new ActNodeRef(_selectedTrack, _selectedNode);
+            if (!ActSelectionEdits.IsValid(asset, primary))
+            {
+                if (_selection.Count > 0)
+                {
+                    primary = _selection[0];
+                }
+                else if (_selectedNode < 0 && _selectedTrack >= 0 && _selectedTrack < asset.tracks.Count &&
+                         asset.tracks[_selectedTrack] != null)
+                {
+                    // 仅选中轨道（点击轨道头 / 添加轨道后）：保留 _selectedTrack、_selectedNode = -1。
+                    _selectionAnchor = ActNodeRef.None;
+                    SaveSelectionToSession();
+                    return;
+                }
+                else
+                {
+                    primary = ActNodeRef.None;
+                }
+            }
+
+            _selectedTrack = primary.TrackIndex;
+            _selectedNode = primary.NodeIndex;
+            if (_selection.Count > 0 && !ActSelectionEdits.Contains(_selection, primary))
+            {
+                _selection.Add(primary);
+                CaptureSelectedIds();
+            }
+
+            if (!ActSelectionEdits.IsValid(asset, _selectionAnchor))
+            {
+                _selectionAnchor = _selection.Count > 0 ? _selection[0] : ActNodeRef.None;
+            }
+
+            SaveSelectionToSession();
+        }
+
+        private void ResetSelectionState()
+        {
+            _selection.Clear();
+            _selectedIds.Clear();
+            _selectionAnchor = ActNodeRef.None;
+            _selectedTrack = -1;
+            _selectedNode = -1;
+            SaveSelectionToSession();
+        }
+
+        /// <summary>重建与 _selection 并行的节点 id 快照（仅记录非空 id）。</summary>
+        private void CaptureSelectedIds()
+        {
+            _selectedIds.Clear();
+            var asset = _session == null ? null : _session.CurrentAsset;
+            for (var i = 0; i < _selection.Count; i++)
+            {
+                _selectedIds.Add(asset != null && ActSelectionEdits.TryGetNode(asset, _selection[i], out var node) && node != null
+                    ? node.id ?? string.Empty
+                    : string.Empty);
+            }
+        }
+
+        private void SaveSelectionToSession()
+        {
+            if (_selection.Count == 0 || _selectedTrack < 0 || _selectedNode < 0)
+            {
+                SessionState.SetString(SessionSelectionKey, string.Empty);
+                return;
+            }
+
+            if (_selection.Count == 1 && _selection[0] == new ActNodeRef(_selectedTrack, _selectedNode))
+            {
+                SessionState.SetString(SessionSelectionKey, _selectedTrack + "," + _selectedNode);
+                return;
+            }
+
+            var builder = new System.Text.StringBuilder("multi:");
+            for (var i = 0; i < _selection.Count; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(';');
+                }
+
+                builder.Append(_selection[i].TrackIndex).Append(':').Append(_selection[i].NodeIndex);
+            }
+
+            builder.Append('|').Append(_selectedTrack).Append(':').Append(_selectedNode);
+            if (_selectionAnchor.IsValid)
+            {
+                builder.Append('|').Append(_selectionAnchor.TrackIndex).Append(':').Append(_selectionAnchor.NodeIndex);
+            }
+
+            SessionState.SetString(SessionSelectionKey, builder.ToString());
+        }
+
+        /// <summary>单选一个节点（null/无效时清空选择）。Single-selects a node, or clears when invalid.</summary>
+        private void SelectSingle(ActNodeRef reference)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset != null && ActSelectionEdits.IsValid(asset, reference))
+            {
+                SetSelectionInternal(new[] { reference }, reference, reference);
+            }
+            else
+            {
+                ClearSelection();
+            }
+        }
+
+        /// <summary>兼容旧入口：按轨道/节点下标单选。</summary>
+        private void SelectNode(int trackIndex, int nodeIndex)
+        {
+            SelectSingle(new ActNodeRef(trackIndex, nodeIndex));
+            RevealNode(new ActNodeRef(trackIndex, nodeIndex));
+        }
+
+        private void ClearSelection()
+        {
+            if (_selection.Count == 0 && _selectedTrack < 0 && _selectedNode < 0)
+            {
+                RefreshTimelineCanvasState();
+                return;
+            }
+
+            ResetSelectionState();
+            _inspectorTimeErrorText = null;
+            RefreshTimelineCanvasState();
+            RefreshInspector();
+        }
+
+        private void AddToSelection(ActNodeRef reference)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null || !ActSelectionEdits.IsValid(asset, reference))
+            {
+                return;
+            }
+
+            if (!ActSelectionEdits.Contains(_selection, reference))
+            {
+                _selection.Add(reference);
+            }
+
+            _selectionAnchor = reference;
+            _selectedTrack = reference.TrackIndex;
+            _selectedNode = reference.NodeIndex;
+            CaptureSelectedIds();
+            _inspectorTimeErrorText = null;
+            SaveSelectionToSession();
+            RefreshTimelineCanvasState();
+            RefreshInspector();
+            ShowTimelineFeedback("已多选 " + _selection.Count + " 个节点（Ctrl/Cmd 点击切换；拖动任一选中块整体移动）。", false);
+        }
+
+        private void RemoveFromSelection(ActNodeRef reference)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null)
+            {
+                return;
+            }
+
+            _selection.Remove(reference);
+            if (_selectionAnchor == reference)
+            {
+                _selectionAnchor = _selection.Count > 0 ? _selection[_selection.Count - 1] : ActNodeRef.None;
+            }
+
+            // 主选节点不能继续指向刚被取消的节点，否则 EnsureSelectionValid 会把它当作主选重新加回选区。
+            if (_selectedTrack == reference.TrackIndex && _selectedNode == reference.NodeIndex)
+            {
+                _selectedTrack = _selectionAnchor.IsValid ? _selectionAnchor.TrackIndex : (_selection.Count > 0 ? _selection[0].TrackIndex : -1);
+                _selectedNode = _selectionAnchor.IsValid ? _selectionAnchor.NodeIndex : (_selection.Count > 0 ? _selection[0].NodeIndex : -1);
+            }
+
+            EnsureSelectionValid();
+            _inspectorTimeErrorText = null;
+            SaveSelectionToSession();
+            RefreshTimelineCanvasState();
+            RefreshInspector();
+            ShowTimelineFeedback(_selection.Count > 0 ? "已取消该节点选择，仍选中 " + _selection.Count + " 个。" : "已取消选择。", false);
+        }
+
+        private void ApplyShiftRange(ActNodeRef target)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null)
+            {
+                return;
+            }
+
+            var anchor = ActSelectionEdits.IsValid(asset, _selectionAnchor) ? _selectionAnchor : target;
+            var range = ActSelectionEdits.InRange(asset, anchor, target);
+            if (range.Count == 0)
+            {
+                return;
+            }
+
+            SetSelectionInternal(range, target, anchor);
+            ShowTimelineFeedback("范围选择 " + range.Count + " 个节点（从锚点 " + (anchor.TrackIndex + 1) + "·" + (anchor.NodeIndex + 1) +
+                                 " 到 " + (target.TrackIndex + 1) + "·" + (target.NodeIndex + 1) + "）。", false);
+        }
+
+        private void SetPrimaryReference(ActNodeRef reference)
+        {
+            _selectedTrack = reference.TrackIndex;
+            _selectedNode = reference.NodeIndex;
+            SaveSelectionToSession();
+            if (_timelineCanvas != null)
+            {
+                _timelineCanvas.SetSelection(_selection);
+            }
+
+            _inspectorTimeErrorText = null;
+            RefreshTimelineCanvasState();
+            RefreshInspector();
+        }
+
+        private void SetSelection(IReadOnlyList<ActNodeRef> selection, ActNodeRef primary, ActNodeRef anchor)
+        {
+            SetSelectionInternal(selection, primary, anchor);
+        }
+
+        private void SetSelectionInternal(IReadOnlyList<ActNodeRef> selection, ActNodeRef primary, ActNodeRef anchor)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            _selection.Clear();
+            if (asset != null && selection != null)
+            {
+                for (var i = 0; i < selection.Count; i++)
+                {
+                    if (ActSelectionEdits.IsValid(asset, selection[i]) && !ActSelectionEdits.Contains(_selection, selection[i]))
+                    {
+                        _selection.Add(selection[i]);
+                    }
+                }
+            }
+
+            _selectionAnchor = ActSelectionEdits.Contains(_selection, anchor) ? anchor : (_selection.Count > 0 ? _selection[0] : ActNodeRef.None);
+            if (ActSelectionEdits.Contains(_selection, primary))
+            {
+                _selectedTrack = primary.TrackIndex;
+                _selectedNode = primary.NodeIndex;
+            }
+            else
+            {
+                _selectedTrack = _selection.Count > 0 ? _selection[0].TrackIndex : -1;
+                _selectedNode = _selection.Count > 0 ? _selection[0].NodeIndex : -1;
+            }
+
+            _inspectorTimeErrorText = null;
+            CaptureSelectedIds();
+            SaveSelectionToSession();
+            RefreshTimelineCanvasState();
+            RefreshInspector();
+        }
+
+        /// <summary>选中一个校验定位到的节点并把对应轨道/时间滚动到可见区域。</summary>
+        private void RevealNode(ActNodeRef reference)
+        {
+            var asset = _session == null ? null : _session.CurrentAsset;
+            if (asset == null || !ActSelectionEdits.IsValid(asset, reference))
+            {
+                return;
+            }
+
+            SelectSingle(reference);
+            EnsureNodeVisible(reference);
+        }
+
+        private void EnsureTrackVisible(int trackIndex)
+        {
+            if (_timelineScroll == null || _timelineCanvas == null || trackIndex < 0)
+            {
+                return;
+            }
+
+            var top = trackIndex * ActTimelineLayout.RowHeight;
+            var rowHeight = ActTimelineLayout.RowHeight;
+            var scroll = _timelineScroll.scrollOffset;
+            var viewportHeight = _timelineScroll.layout.height;
+            var targetY = scroll.y;
+            if (top < scroll.y)
+            {
+                targetY = top;
+            }
+            else if (top + rowHeight > scroll.y + viewportHeight)
+            {
+                targetY = top + rowHeight - viewportHeight + ActTimelineLayout.BottomPadding;
+            }
+
+            targetY = ActTimelineViewport.ClampScroll(targetY, _timelineCanvas.layout.height, viewportHeight);
+            ApplyScrollRaw(new Vector2(scroll.x, targetY));
+        }
+
+        private void EnsureNodeVisible(ActNodeRef reference)
+        {
+            if (_timelineScroll == null || _timelineCanvas == null || _session == null || _session.CurrentAsset == null)
+            {
+                return;
+            }
+
+            if (!ActSelectionEdits.TryGetNode(_session.CurrentAsset, reference, out var node))
+            {
+                return;
+            }
+
+            EnsureTrackVisible(reference.TrackIndex);
+            var scroll = _timelineScroll.scrollOffset;
+            var left = node.start * _pixelsPerSecond;
+            var right = (node.start + node.length) * _pixelsPerSecond;
+            var viewportWidth = _timelineScroll.layout.width;
+            var targetX = scroll.x;
+            if (left < scroll.x)
+            {
+                targetX = Mathf.Max(0f, left - 24f);
+            }
+            else if (right > scroll.x + viewportWidth)
+            {
+                targetX = right - viewportWidth + 24f;
+            }
+
+            targetX = ActTimelineViewport.ClampScroll(targetX, _timelineCanvas.layout.width, viewportWidth);
+            ApplyScrollRaw(new Vector2(targetX, _timelineScroll.scrollOffset.y));
         }
     }
 }
