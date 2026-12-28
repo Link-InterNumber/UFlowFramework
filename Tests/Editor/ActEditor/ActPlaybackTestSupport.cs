@@ -147,10 +147,12 @@ namespace PowerCellStudio.Tests
         public int RoundResetCalls { get; private set; }
         public float LastEnterLocal { get; private set; } = float.NaN;
         public float LastTickLocal { get; private set; } = float.NaN;
+        public float LastTickDelta { get; private set; } = float.NaN;
         public float LastExitLocal { get; private set; } = float.NaN;
         public float FixedStepTotal { get; private set; }
         public bool PreparePending => _pendingPrepare != null;
         public readonly List<float> TickLocals = new List<float>();
+        public readonly List<float> TickDeltas = new List<float>();
         public readonly List<float> EnterLocals = new List<float>();
         public readonly List<float> ExitLocals = new List<float>();
 
@@ -217,11 +219,13 @@ namespace PowerCellStudio.Tests
             }
         }
 
-        public override void OnTick(float localTime)
+        public override void OnTick(float localTime, float deltaTime)
         {
             TickCalls++;
             LastTickLocal = localTime;
+            LastTickDelta = deltaTime;
             TickLocals.Add(localTime);
+            TickDeltas.Add(deltaTime);
             Log("tick", localTime);
             if (_node.throwOnTick)
             {
@@ -315,7 +319,7 @@ namespace PowerCellStudio.Tests
             LastLocal = localTime;
         }
 
-        public override void OnTick(float localTime)
+        public override void OnTick(float localTime, float deltaTime)
         {
             TickCount++;
             TotalTicks++;
@@ -376,7 +380,7 @@ namespace PowerCellStudio.Tests
                 ProbeLog.Add(_tag, "enter", Now, localTime);
             }
 
-            public override void OnTick(float localTime)
+            public override void OnTick(float localTime, float deltaTime)
             {
                 ProbeLog.Add(_tag, "tick", Now, localTime);
             }
@@ -509,7 +513,7 @@ namespace PowerCellStudio.Tests
             }
         }
 
-        public override void OnTick(float localTime)
+        public override void OnTick(float localTime, float deltaTime)
         {
             var u = localTime / _length;
             if (u < 0f)

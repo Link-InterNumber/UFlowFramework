@@ -78,6 +78,7 @@ namespace PowerCellStudio.Editor.Act
         private ActDragSession _nodeDragSession;
         private bool _pointerCaptureOutHandling;
         private bool _releasingTimelinePointer;
+        private VisualElement _rootHost;
 
         // ------------------------------------------------------------------ build
 
@@ -1001,12 +1002,12 @@ namespace PowerCellStudio.Editor.Act
         }
 
         /// <summary>
-        /// 播放头拖动/点击 → 立即驱动隔离预览的克隆（Seek/求值到该时间）：自动暂停自动推进，只把本次真正越过的
+        /// 播放头拖动/点击 → 立即驱动当前活动专用场景里的真实目标（Seek/求值到该时间）：自动暂停自动推进，只把本次真正越过的
         /// 事件键边界写入预览日志；没有目标或 Act 时只移动播放头，不影响编辑。
         /// </summary>
         private void ScrubPreviewTo(float time)
         {
-            if (_preview == null || _preview.IsSuspendedForPlay || _preview.IsDisposed)
+            if (_preview == null || _preview.IsDisposed)
             {
                 return;
             }
@@ -1016,24 +1017,8 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            if (_preview.IsPlayDomain)
-            {
-                // Play 模式隔离预览同样允许拖动播放头：暂停真实 Runner 并静默 Seek 到目标时间，
-                // 克隆立即求值；之后「▶ 播放」从该时间继续。
-                if (_preview.PlayHost == null || !_preview.PlayHost.Succeeded)
-                {
-                    return;
-                }
-
-                if (!_preview.ScrubTo(time) && !string.IsNullOrEmpty(_preview.LastActionMessage))
-                {
-                    ShowTimelineWarningFeedback("无法擦洗预览：" + _preview.LastActionMessage);
-                }
-
-                return;
-            }
-
-            if (_preview.Source == null || _preview.Clone == null)
+            // 专用场景未加载/非活动或未选目标：只移动播放头，不读写任何场景对象，也不报错打断编辑。
+            if (!_preview.IsDedicatedSceneActive || _preview.Target == null)
             {
                 return;
             }
@@ -1242,6 +1227,7 @@ namespace PowerCellStudio.Editor.Act
                 _nodeDragMode = mode;
                 _nodeDragPressedRef = reference;
                 _nodeDragPressedWasSelected = wasSelected && !ctrl && !shift;
+                ApplyNodeGestureCursor(mode);
                 if (!ctrl && !shift)
                 {
                     _selectionAnchor = reference;
@@ -1523,6 +1509,7 @@ namespace PowerCellStudio.Editor.Act
             _timelineCanvas.DragActive = true;
             _timelineCanvas.DragSession = session;
             _timelineCanvas.Refresh();
+            ApplyNodeGestureCursor(session.Mode);
             ShowDragFeedback(session);
         }
 
@@ -1565,6 +1552,19 @@ namespace PowerCellStudio.Editor.Act
         }
 
         private void FinishNodeDrag(Vector2 panelPos, PointerUpEvent evt)
+        {
+            try
+            {
+                FinishNodeDragCore(panelPos, evt);
+            }
+            finally
+            {
+                // 无论提交、丢弃还是仅点击，松手后都要清掉根上的手势指针并按指针所在位置恢复悬停指针。
+                RestoreHoverAfterNodeGesture(panelPos);
+            }
+        }
+
+        private void FinishNodeDragCore(Vector2 panelPos, PointerUpEvent evt)
         {
             var wasStarted = _nodeDragStarted;
             var mode = _nodeDragMode;
@@ -1637,6 +1637,11 @@ namespace PowerCellStudio.Editor.Act
         {
             var id = pointerId >= 0 ? pointerId : _nodeDragPointerId;
             ReleaseTimelinePointer(id);
+            if (rootVisualElement != null)
+            {
+                rootVisualElement.style.cursor = StyleKeyword.Null;
+            }
+
             if (_nodeDragPointerDown || _nodeDragStarted)
             {
                 _nodeDragPointerDown = false;
@@ -1650,6 +1655,35 @@ namespace PowerCellStudio.Editor.Act
                     _timelineCanvas.Refresh();
                 }
             }
+        }
+
+        /// <summary>
+        /// 节点手势进行期间，指针被捕获在窗口根上：根容器的 cursor 决定实际显示的鼠标指针
+        /// （UI Toolkit 在捕获时读捕获元素的计算样式）。按手势类型设置：移动=MoveArrow，左右拉边=ResizeHorizontal。
+        /// </summary>
+        private void ApplyNodeGestureCursor(ActDragMode mode)
+        {
+            var cursor = ActEditorCursors.ForMode(mode);
+            if (rootVisualElement != null)
+            {
+                rootVisualElement.style.cursor = cursor;
+            }
+
+            if (_timelineCanvas != null)
+            {
+                _timelineCanvas.style.cursor = cursor;
+            }
+        }
+
+        /// <summary>节点手势结束（松手/取消）后：清掉根上的手势指针，按指针当前位置重算画布悬停指针与 tooltip。</summary>
+        private void RestoreHoverAfterNodeGesture(Vector2 panelPos)
+        {
+            if (rootVisualElement != null)
+            {
+                rootVisualElement.style.cursor = StyleKeyword.Null;
+            }
+
+            UpdateTimelineHoverTooltip(panelPos);
         }
 
         /// <summary>统一「已钳制：」前缀，避免模型原因本身带前缀时在反馈/节点标签上重复。</summary>
@@ -1703,11 +1737,17 @@ namespace PowerCellStudio.Editor.Act
             _nodeDragStarted = false;
             _nodeDragPointerId = -1;
             _nodeDragSession = null;
+            if (rootVisualElement != null)
+            {
+                rootVisualElement.style.cursor = StyleKeyword.Null;
+            }
+
             if (_timelineCanvas != null)
             {
                 _timelineCanvas.Marquee = null;
                 _timelineCanvas.DragActive = false;
                 _timelineCanvas.DragSession = null;
+                _timelineCanvas.style.cursor = StyleKeyword.Null;
                 if (wasActive)
                 {
                     _timelineCanvas.Refresh();
@@ -1728,12 +1768,24 @@ namespace PowerCellStudio.Editor.Act
             if (asset == null || !ActSelectionEdits.TryHitNodeWithEdge(asset, _timelineCanvas.WorldToLocal(panelPos),
                     ActTimelineLayout.RowHeight, _pixelsPerSecond, 0f, out var reference, out var mode))
             {
+                // 不在节点块上：画布恢复默认箭头指针（悬停态不显示节点手势指针）。
+                if (_timelineCanvas.style.cursor.keyword != StyleKeyword.Null)
+                {
+                    _timelineCanvas.style.cursor = StyleKeyword.Null;
+                }
+
                 if (!string.IsNullOrEmpty(_timelineCanvas.tooltip))
                 {
                     _timelineCanvas.tooltip = null;
                 }
 
                 return;
+            }
+
+            var cursor = ActEditorCursors.ForMode(mode);
+            if (_timelineCanvas.style.cursor.keyword == StyleKeyword.Null || !_timelineCanvas.style.cursor.value.Equals(cursor))
+            {
+                _timelineCanvas.style.cursor = cursor;
             }
 
             var text = DescribeTimelineHoverTooltip(asset, reference, mode, _problems);

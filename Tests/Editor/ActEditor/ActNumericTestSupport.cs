@@ -190,7 +190,7 @@ namespace PowerCellStudio.Tests
                 _seen = seen ?? new List<double>();
             }
 
-            public override void OnTick(float localTime)
+            public override void OnTick(float localTime, float deltaTime)
             {
                 if (_target == null || _seen == null)
                 {

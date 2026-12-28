@@ -13,8 +13,6 @@ namespace PowerCellStudio.Editor.Act
     {
         private const float DragThreshold = 4f;
 
-        private string _nodeCategory;
-        private string _nodeSearchText = string.Empty;
         private ToolbarSearchField _nodeSearchField;
         private VisualElement _nodeTabsContainer;
         private ScrollView _nodeListScroll;
@@ -36,8 +34,8 @@ namespace PowerCellStudio.Editor.Act
         {
             var panel = new VisualElement();
             panel.name = "ActNodeLibrary";
-            panel.style.flexGrow = 1.12f;
-            panel.style.minHeight = 188f;
+            panel.style.flexGrow = 1f;
+            panel.style.minHeight = 0f;
             panel.style.flexShrink = 1f;
             panel.style.flexDirection = FlexDirection.Column;
             panel.style.paddingLeft = 10f;
@@ -50,11 +48,13 @@ namespace PowerCellStudio.Editor.Act
             panel.style.borderBottomLeftRadius = 4f;
             panel.style.borderBottomRightRadius = 4f;
             AddBorder(panel, SeparatorColor);
+            _nodeLibraryPanel = panel;
 
             var heading = new VisualElement();
             heading.style.flexDirection = FlexDirection.Row;
             heading.style.alignItems = Align.Center;
             heading.style.marginBottom = 5f;
+            heading.style.flexShrink = 0f;
             var headingLabel = new Label("节点库");
             headingLabel.style.fontSize = 11f;
             headingLabel.style.letterSpacing = 1f;
@@ -81,6 +81,7 @@ namespace PowerCellStudio.Editor.Act
             _nodeTabsContainer.style.flexDirection = FlexDirection.Row;
             _nodeTabsContainer.style.flexWrap = Wrap.Wrap;
             _nodeTabsContainer.style.marginBottom = 4f;
+            _nodeTabsContainer.style.flexShrink = 0f;
             panel.Add(_nodeTabsContainer);
 
             _nodeSearchField = new ToolbarSearchField();
@@ -92,9 +93,11 @@ namespace PowerCellStudio.Editor.Act
             _nodeSearchField.style.marginRight = 0f;
             _nodeSearchField.style.marginTop = 0f;
             _nodeSearchField.style.marginBottom = 4f;
+            _nodeSearchField.style.flexShrink = 0f;
             _nodeSearchField.RegisterValueChangedCallback(evt =>
             {
-                _nodeSearchText = evt.newValue ?? string.Empty;
+                // 搜索词只写当前窗口模型；刷新结果时也从模型读取，避免两份状态失同步。
+                _sidebarModel?.SetNodeLibrarySearch(evt.newValue);
                 RefreshNodeResults();
             });
             panel.Add(_nodeSearchField);
@@ -113,6 +116,8 @@ namespace PowerCellStudio.Editor.Act
             _nodeListScroll.style.paddingRight = 4f;
             _nodeListScroll.style.paddingTop = 4f;
             _nodeListScroll.style.paddingBottom = 4f;
+            _nodeListScroll.RegisterCallback<GeometryChangedEvent>(OnNodeListGeometryChanged);
+            _nodeListScroll.contentContainer.RegisterCallback<GeometryChangedEvent>(OnNodeListGeometryChanged);
             panel.Add(_nodeListScroll);
 
             _nodeLibraryFeedback = new Label();
@@ -122,6 +127,7 @@ namespace PowerCellStudio.Editor.Act
             _nodeLibraryFeedback.style.whiteSpace = WhiteSpace.Normal;
             _nodeLibraryFeedback.style.marginTop = 5f;
             _nodeLibraryFeedback.style.marginBottom = 0f;
+            _nodeLibraryFeedback.style.flexShrink = 0f;
             panel.Add(_nodeLibraryFeedback);
 
             return panel;
@@ -135,9 +141,11 @@ namespace PowerCellStudio.Editor.Act
             }
 
             var categories = ActNodeRegistry.Categories;
-            if (!string.IsNullOrEmpty(_nodeCategory) && !ContainsCategory(categories, _nodeCategory))
+            var category = NodeLibraryCategory;
+            if (!string.IsNullOrEmpty(category) && !ContainsCategory(categories, category))
             {
-                _nodeCategory = null;
+                // 注册表里已不存在的分类回退「全部」；搜索词与滚动位置保留。
+                _sidebarModel?.SetNodeLibraryCategory(null);
             }
 
             _nodeTabsContainer.Clear();
@@ -165,17 +173,18 @@ namespace PowerCellStudio.Editor.Act
 
         private VisualElement MakeNodeTab(string label, string category)
         {
+            var currentCategory = NodeLibraryCategory;
             var isSelected = category == null
-                ? string.IsNullOrEmpty(_nodeCategory)
-                : string.Equals(_nodeCategory, category, StringComparison.Ordinal);
+                ? string.IsNullOrEmpty(currentCategory)
+                : string.Equals(currentCategory, category, StringComparison.Ordinal);
             var button = new Button(() =>
             {
-                if (string.Equals(_nodeCategory, category, StringComparison.Ordinal))
+                if (string.Equals(NodeLibraryCategory, category, StringComparison.Ordinal))
                 {
                     return;
                 }
 
-                _nodeCategory = category;
+                _sidebarModel?.SetNodeLibraryCategory(category);
                 RefreshNodeLibrary();
             })
             {
@@ -213,14 +222,16 @@ namespace PowerCellStudio.Editor.Act
 
             var total = ActNodeRegistry.All.Count;
             var shown = 0;
-            var query = string.IsNullOrWhiteSpace(_nodeSearchText) ? string.Empty : _nodeSearchText.Trim();
-            foreach (var descriptor in ActNodeRegistry.Search(_nodeCategory, _nodeSearchText))
+            var category = NodeLibraryCategory;
+            var searchText = NodeLibrarySearchText;
+            var query = string.IsNullOrWhiteSpace(searchText) ? string.Empty : searchText.Trim();
+            foreach (var descriptor in ActNodeRegistry.Search(category, searchText))
             {
                 content.Add(BuildNodeRow(descriptor));
                 shown++;
             }
 
-            var filterText = string.IsNullOrEmpty(_nodeCategory) ? "全部" : _nodeCategory;
+            var filterText = string.IsNullOrEmpty(category) ? "全部" : category;
             _nodeCountLabel.text = shown == total ? total + " 个" : shown + " / " + total + " 个";
             _nodeCountLabel.tooltip = "当前分类：" + filterText + (query.Length > 0 ? " · 搜索：" + query : string.Empty);
 
@@ -246,12 +257,12 @@ namespace PowerCellStudio.Editor.Act
             else if (query.Length > 0)
             {
                 empty.text = "没有匹配“" + query + "”的节点" +
-                             (string.IsNullOrEmpty(_nodeCategory) ? "。" : "（当前分类：" + _nodeCategory + "）。") +
+                             (string.IsNullOrEmpty(category) ? "。" : "（当前分类：" + category + "）。") +
                              "\n试试清空搜索、换关键词，或切换到「全部」分类。";
             }
             else
             {
-                empty.text = "分类「" + _nodeCategory + "」下没有可用节点。";
+                empty.text = "分类「" + category + "」下没有可用节点。";
             }
 
             content.Add(empty);

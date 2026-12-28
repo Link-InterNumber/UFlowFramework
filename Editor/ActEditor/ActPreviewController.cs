@@ -9,7 +9,7 @@ using UnityEngine.SceneManagement;
 
 namespace PowerCellStudio.Editor.Act
 {
-    /// <summary>Act 编辑器预览控制器的公开状态。State of the Act preview controller.</summary>
+    /// <summary>Act 编辑器预览控制器的公开状态（由轮次模型 + Runner 状态派生，不是第二状态源）。State of the Act preview controller.</summary>
     public enum ActPreviewState
     {
         /// <summary>空闲（未开始、已停止或已自然播完）。Idle / stopped / naturally completed.</summary>
@@ -18,13 +18,13 @@ namespace PowerCellStudio.Editor.Act
         /// <summary>正在等待节点异步资源准备（加载中）。Waiting for async resource preparation.</summary>
         Preparing = 1,
 
-        /// <summary>正在按真实编辑器时钟播放（EditMode 预览或 Play 模式隔离预览）。Playing.</summary>
+        /// <summary>正在按真实编辑器时钟播放（EditMode 直接预览）。Playing.</summary>
         Playing = 2,
 
         /// <summary>已暂停（时间不推进，可 Seek/恢复）。Paused.</summary>
         Paused = 3,
 
-        /// <summary>被阻塞：校验 Error，或运行/准备失败；须修正或停止。Blocked by validation/runtime error.</summary>
+        /// <summary>求值/准备失败；本轮仍开放、原基线保留，可停止还原。Blocked by runtime error.</summary>
         Error = 4
     }
 
@@ -78,20 +78,20 @@ namespace PowerCellStudio.Editor.Act
     }
 
     /// <summary>
-    /// Act 编辑器的隔离预览控制器：不依赖 VisualElement，可在 EditMode 测试。它负责：
-    /// 建立/关闭独立的 Unity 预览场景（<see cref="ActPreviewScene"/>）与专用渲染相机；从工作场景对象或 Prefab 资产克隆到预览场景；
-    /// 用 <see cref="ActRunner"/>（AutoUpdate=false，手动 Tick，EditMode 门控）驱动同一个纯 C# 求值内核（不复制语义）；
-    /// 播放/暂停/停止/循环/速度/擦洗（静默 Seek + 按跨越边界记录事件日志）；校验门禁与编辑后安全重建；
-    /// 以及 Play 模式隔离预览的交接（<see cref="ActPreviewHandoff"/> → <see cref="ActPreviewRuntimeHost"/>，真实运行时/物理场景）。
+    /// Act 编辑器的 EditMode 直接预览控制器（不依赖 VisualElement，可在 EditMode 测试直接驱动）。它负责：
+    /// 只对「当前活动专用 ACT 场景」里的真实 GameObject 目标（不克隆、不代理、不隐藏、不建工具相机/RT/自动取景）做
+    /// 预览轮次调度——轮次/基线生命周期由纯状态模型 <see cref="ActPreviewRoundModel"/> 决定，所有副作用经单一
+    /// <c>Execute(decision)</c> 命令执行器按序落地；首次可写动作前用 <see cref="ActPreviewRootSnapshot"/> 取目标根完整可序列化
+    /// 状态作为本轮基线；停止/换目标/清目标/切 Act/离开场景/关窗按模型命令结束并还原；目标原本无 <see cref="ActRunner"/> 时
+    /// 首次有效动作前临时挂载（不持久化、不进 Undo）并在清理时移除，已有 Runner 则复用并做最小接管/恢复。
     /// </summary>
     /// <remarks>
-    /// <para><b>隔离：</b>克隆只放在 Unity 预览场景里，源对象只被读取；所有写入（Transform/数值/Animator/AudioSource/…）都只发生在克隆上。
-    /// 场景切换/关闭时销毁预览场景与克隆，工作场景 dirty 标志不变。</para>
-    /// <para><b>EditMode 门控：</b>EditMode 会话使用 <see cref="ActRunner.EditModePreviewGate"/> = true：音效/特效/受力节点只校验、
-    /// 不加载资源、不实例化/不播放/不施力；动画、Transform、数值（含叠加）、事件键照常真实执行；事件键通过 Runner 的
-    /// <c>EventRaised</c> 观察钩子写入日志，不调用任何按 key 订阅的业务回调。</para>
+    /// <para><b>求值：</b>直接驱动目标对象上的 <see cref="ActRunner"/>（AutoUpdate=false，手动 Tick，EditModePreviewGate=true）：
+    /// EditMode 可执行节点真实求值，PlayModeOnly 节点只校验/标记不执行；事件键通过 Runner 的 <c>EventRaised</c> 观察钩子写入日志。</para>
     /// <para><b>事件日志：</b>播放推进跨越边界时由内核派发一次，记录一次；擦洗只对本次擦洗真正越过的边界记录（不重放 0..t 的全部历史）；
-    /// 同一时刻反复 Tick/停留不重复记录；开始新一轮播放、停止、切换 Act/目标或刷新克隆会清空日志。</para>
+    /// 同一时刻反复 Tick/停留不重复记录；开始新一轮/完成态重播、停止、切换 Act/目标、同 Act 编辑重建时清空日志。</para>
+    /// <para><b>轮次：</b>自然播完/求值失败仍是同一未结束轮，原基线保留；只有 Stop 或换目标/清目标/切 Act/切走场景/关窗等明确动作
+    /// 才结束并还原本轮。暂停、继续、调速、切循环、中途擦洗/回绕、自然播完、完成后再次播放都不重取基线。</para>
     /// </remarks>
     public sealed class ActPreviewController : IDisposable
     {
@@ -104,92 +104,104 @@ namespace PowerCellStudio.Editor.Act
 
         private const float Epsilon = 1e-4f;
 
+        private readonly ActPreviewRoundModel _rounds;
         private readonly List<ActProblem> _problems = new List<ActProblem>();
         private readonly List<ActPreviewEventEntry> _events = new List<ActPreviewEventEntry>();
 
-        // ---- 配置 / 源 ----
+        // ---- 配置 / 目标 / 运行时 ----
         private ActAsset _asset;
-        private bool _transientAsset;
-        private GameObject _source;
-        private ActPreviewSourceKind _sourceKind = ActPreviewSourceKind.None;
+        private GameObject _target;
+        private ActRunner _runner;
+        private bool _runnerIsTemporary;
+        private RunnerTakeover _runnerTakeover;
+        private bool _runnerTakenOver;
         private IAssetLoader _injectedLoader;
         private string _lastAssetSignature;
         private bool _loop;
         private float _speed = 1f;
 
-        // ---- 预览场景 / 克隆 ----
-        private Scene _previewScene;
-        private GameObject _root;
-        private Camera _camera;
-        private Light _light;
-        private int _previewSceneHandle;
-        private GameObject _clone;
-        private ActRunner _runner;
-
-        // ---- 会话状态 ----
-        private ActPreviewState _state = ActPreviewState.Idle;
+        // ---- 轮次 / 基线 / 时间 ----
+        private ActPreviewRootSnapshot _baseline;
+        private int _roundSerialAtStart;
         private float _time;
-        private bool _liveSession;
-        private bool _needsCloneRestore;
         private bool _evaluationStarted;
         private bool _disposed;
-        private bool _insidePlayCall;
+        private bool _ignoreRunnerCallbacks;
         private string _errorReason;
         private string _lastActionMessage;
+        private string _dedicatedScenePath;
 
-        // 待应用的时间（异步准备完成后 / 编辑重建时）：Seek 到该时间，并决定随后是否继续播放。
-        private float? _pendingApplyTime;
-        private bool _pendingResume;
-        private float? _pendingScrubFrom;
+        // ---- 异步准备（Preparing）完成后的待应用 Seek/暂停/继续 ----
+        private bool _hasPendingApply;
+        private float _pendingApplyTime;
+        private float _pendingApplyFrom;
+        private bool _pendingApplyIncludeAtFrom;
+        private bool _pendingApplyLogCrossings;
+        private bool _pendingApplyResume;
 
         // ---- 事件日志 ----
         private int _logVersion;
 
-        // ---- 渲染 ----
-        private RenderTexture _renderTexture;
-        private int _rtWidth;
-        private int _rtHeight;
-        private bool _renderDirty = true;
-
-        // ---- Play 模式预览（Play 域） / 挂起 ----
-        private bool _playDomain;
-        private bool _suspendedForPlay;
-        private bool _playPreviewRequested;
-        private ActPreviewRuntimeHost _playHost;
-        private bool _playHostFailed;
-        private string _playError;
-        private bool _playCompleted;
-        private bool _playExitRequested;
-        private bool _playAutoExit;
-        private ActAsset _playTransientAsset;
+        private struct RunnerTakeover
+        {
+            public bool Loop;
+            public float Speed;
+            public bool Enabled;
+            public bool AutoUpdate;
+            public bool IgnoreTimeScale;
+            public bool EditModePreviewGate;
+        }
 
         /// <summary>状态/时间/日志/校验变化时触发（播放时每个推进的时间步都会触发）。Raised when state/time/log/problems change.</summary>
         public event Action Changed;
 
-        /// <summary>渲染纹理被重建（尺寸变化/重建）时触发，UI 需重新绑定 Image.image。Raised when the render texture is recreated.</summary>
-        public event Action TextureChanged;
+        // ------------------------------------------------------------------ 构造
+
+        /// <summary>创建 EditMode 直接预览控制器。初始专用场景活动状态按当前活动场景只读判定。</summary>
+        public ActPreviewController()
+        {
+            _rounds = new ActPreviewRoundModel(null, ActPreviewSceneService.IsDedicatedSceneActive);
+            _dedicatedScenePath = ActPreviewSceneService.GetDedicatedScenePath();
+        }
 
         // ------------------------------------------------------------------ 只读状态
 
-        /// <summary>当前预览状态。Current state.</summary>
-        public ActPreviewState State => _state;
-
-        /// <summary>当前时间（秒，0..Duration）。Current preview time in seconds.</summary>
-        public float Time => _playDomain ? (_playHost != null ? _playHost.CurrentTime : 0f) : _time;
-
-        /// <summary>总时长（秒）：当前 Act 的 Duration；无 Act 为 0。Total duration in seconds.</summary>
-        public float Duration
+        /// <summary>当前预览状态（由轮次阶段与 Runner 瞬时状态派生；自然播完显示 Idle 但 <see cref="IsRoundOpen"/> 仍为 true）。</summary>
+        public ActPreviewState State
         {
             get
             {
-                if (_playDomain)
+                if (_disposed)
                 {
-                    return _playHost != null ? _playHost.Runner.Duration : 0f;
+                    return ActPreviewState.Idle;
                 }
 
-                return _asset == null ? 0f : _asset.Duration;
+                switch (_rounds.PlaybackPhase)
+                {
+                    case ActPreviewPlaybackPhase.Playing:
+                        if (_runner != null && _runner.State == ActRunnerState.Preparing)
+                        {
+                            return ActPreviewState.Preparing;
+                        }
+
+                        return ActPreviewState.Playing;
+                    case ActPreviewPlaybackPhase.Paused:
+                        return ActPreviewState.Paused;
+                    case ActPreviewPlaybackPhase.Completed:
+                        return ActPreviewState.Idle;
+                    case ActPreviewPlaybackPhase.Failed:
+                        return ActPreviewState.Error;
+                    default:
+                        return ActPreviewState.Idle;
+                }
             }
         }
+
+        /// <summary>当前时间（秒，0..Duration）。Current preview time in seconds.</summary>
+        public float Time => _time;
+
+        /// <summary>总时长（秒）：当前 Act 的 Duration；无 Act 为 0。Total duration in seconds.</summary>
+        public float Duration => _asset == null ? 0f : _asset.Duration;
 
         /// <summary>当前循环设置。Loop setting.</summary>
         public bool Loop => _loop;
@@ -197,34 +209,40 @@ namespace PowerCellStudio.Editor.Act
         /// <summary>当前速度设置。Speed setting.</summary>
         public float Speed => _speed;
 
-        /// <summary>当前 Act（EditMode 预览或 Play 域交接恢复后的 Act）。The Act being previewed.</summary>
+        /// <summary>当前 Act（预览目标为 null 时仍可校验 Act 级问题）。The Act being previewed.</summary>
         public ActAsset Asset => _asset;
 
-        /// <summary>当前预览源（工作场景对象或 Prefab 资产）；无目标时为 null。The preview source, or null.</summary>
-        public GameObject Source => _source;
+        /// <summary>当前预览目标：当前活动专用 ACT 场景里的真实 GameObject；无目标时为 null。The real target GameObject, or null.</summary>
+        public GameObject Target => _target;
 
-        /// <summary>预览源类型。Kind of the preview source.</summary>
-        public ActPreviewSourceKind SourceKind => _sourceKind;
-
-        /// <summary>预览场景里的克隆（含 <see cref="ActRunner"/>）；无克隆时为 null。Runtime clone inside the preview scene.</summary>
-        public GameObject Clone => _clone;
-
-        /// <summary>克隆上的 <see cref="ActRunner"/>（EditMode 预览）；无会话时为 null。</summary>
+        /// <summary>当前轮正在使用的 <see cref="ActRunner"/>（临时挂载或复用已有）；无未结束轮/已清理后为 null。</summary>
         public ActRunner Runner => _runner;
 
-        /// <summary>预览用的独立 Unity 预览场景；无/已关闭时无效。The dedicated Unity preview scene.</summary>
-        public Scene PreviewScene => _previewScene;
+        /// <summary>当前目标上的 Runner 是否为预览临时挂载（停止/清理后移除）。Whether the runner was added temporarily by preview.</summary>
+        public bool RunnerIsTemporary => _runnerIsTemporary;
 
-        /// <summary>预览场景句柄（无效为 0）。Preview scene handle, or 0.</summary>
-        public int PreviewSceneHandle => _previewSceneHandle;
+        /// <summary>专用 ACT 场景当前是否已加载且为活动场景（由 <see cref="SyncDedicatedSceneState"/> 与真实活动场景保持同步）。</summary>
+        public bool IsDedicatedSceneActive => _rounds.IsDedicatedSceneActive;
 
-        /// <summary>预览相机（属于预览场景）。Preview render camera.</summary>
-        public Camera PreviewCamera => _camera;
+        /// <summary>
+        /// 当前是否处于 Play 域（Unity 真实 Play 中由 <see cref="ActRunner"/> 的 PlayerLoop <c>Update/FixedUpdate</c> 驱动，
+        /// 窗口时钟只同步时间/刷新 UI，绝不再次手动 Tick）。进入 Play / 退出 Play 由窗口调用 <see cref="EnterPlay"/> / <see cref="ExitPlay"/>。
+        /// </summary>
+        public bool IsPlayDomain => _rounds.Domain == ActPreviewDomain.Play;
 
-        /// <summary>预览渲染纹理（控制器的渲染视图数据源）；未创建时为 null。Render texture for the preview view.</summary>
-        public RenderTexture Texture => _renderTexture;
+        /// <summary>本轮是否仍未结束（自然播完/失败后仍为 true；只有 Stop 等结束动作才为 false）。</summary>
+        public bool IsRoundOpen => _rounds.IsRoundOpen;
 
-        /// <summary>校验问题（以当前克隆为目标；无克隆时目标为 null 的 Act 级校验）。Current problems.</summary>
+        /// <summary>本轮是否仍保留轮初基线（与 <see cref="IsRoundOpen"/> 同义）。</summary>
+        public bool HasBaseline => _rounds.HasBaseline;
+
+        /// <summary>轮次序号：每开始新一轮递增（从 1 起），结束本轮后保留最后值、永不复用。</summary>
+        public int RoundSerial => _rounds.RoundSerial;
+
+        /// <summary>本轮内求值器瞬时阶段（Playing/Paused/Completed/Failed/Stopped）。</summary>
+        public ActPreviewPlaybackPhase PlaybackPhase => _rounds.PlaybackPhase;
+
+        /// <summary>校验问题（以当前真实目标为目标；无目标时为目标为 null 的 Act 级校验）。Current problems.</summary>
         public IReadOnlyList<ActProblem> Problems => _problems;
 
         /// <summary>预览事件日志（按发生顺序，最多 <see cref="MaxEventLogEntries"/> 条）。Visible preview event log.</summary>
@@ -236,48 +254,14 @@ namespace PowerCellStudio.Editor.Act
         /// <summary>是否已释放。Whether disposed.</summary>
         public bool IsDisposed => _disposed;
 
-        /// <summary>是否处于 Play 模式预览的 Play 域宿主模式。Whether this controller runs in the Play-mode domain.</summary>
-        public bool IsPlayDomain => _playDomain;
-
-        /// <summary>是否因为进入 Play 模式而挂起（EditMode 域恢复时用）。Whether suspended for Play.</summary>
-        public bool IsSuspendedForPlay => _suspendedForPlay;
-
-        /// <summary>Play 模式预览是否由当前控制器真正启动（Play 域）。Whether the Play host was started here.</summary>
-        public bool HasPlayHost => _playHost != null;
-
-        /// <summary>Play 模式预览的宿主（Play 域）。The Play-mode runtime host.</summary>
-        public ActPreviewRuntimeHost PlayHost => _playHost;
-
-        /// <summary>Play 模式播完后自动退出 Play（默认 false，可由 UI 勾选）。Auto-exit Play mode after natural completion.</summary>
-        public bool AutoExitPlayPreviewOnComplete
-        {
-            get => _playAutoExit;
-            set => _playAutoExit = value;
-        }
-
-        /// <summary>最近一次被拒绝的操作原因（例如 Play 被门禁阻止）。Last rejected action reason.</summary>
+        /// <summary>最近一次被拒绝的操作原因（例如 Play/Scrub/无效目标被拒）。Last rejected action reason.</summary>
         public string LastActionMessage => _lastActionMessage;
 
         /// <summary>最近一次运行/准备失败的可读原因；成功后清空。Last runtime/prepare error reason.</summary>
         public string ErrorReason => _errorReason;
 
-        /// <summary>Play 模式预览启动失败的可读原因；无失败为 null。</summary>
-        public string PlayError => _playError;
-
-        /// <summary>Play 模式预览是否启动失败（Play 域）。Whether the Play host failed to start.</summary>
-        public bool PlayHostFailed => _playHostFailed;
-
-        /// <summary>本次进入 Play 是否由「Play 模式预览」按钮主动发起（false 表示只是普通 Play 时挂起预览）。</summary>
-        public bool PlayPreviewRequested => _playPreviewRequested;
-
-        /// <summary>Play 域是否在等待 Application.isPlaying 后启动隔离宿主。Whether Play-domain startup is still pending.</summary>
-        public bool IsWaitingForPlayDomainStart => _playDomain && _playPreviewRequested && _playHost == null && !_playHostFailed;
-
-        /// <summary>Play 模式预览是否已自然播完（非循环）。Whether the Play preview completed (non-loop).</summary>
-        public bool PlayCompleted => _playCompleted;
-
-        /// <summary>是否预览门禁通过（可以进行预览操作）。Whether the preview gate passes.</summary>
-        public bool CanPreview => GateReason == null && !_disposed && !_playDomain;
+        /// <summary>是否预览门禁通过（场景活动、有 Act、无阻塞校验 Error、已选目标）。Whether the preview gate passes.</summary>
+        public bool CanPreview => GateReason == null && !_disposed;
 
         /// <summary>当前不能预览的原因；可预览时为 null。Reason the preview is blocked, or null.</summary>
         public string GateReason
@@ -289,19 +273,14 @@ namespace PowerCellStudio.Editor.Act
                     return "预览已关闭。";
                 }
 
-                if (_playDomain)
+                if (!_rounds.IsDedicatedSceneActive)
                 {
-                    if (_playHostFailed)
+                    if (Application.isPlaying || _rounds.Domain == ActPreviewDomain.Play)
                     {
-                        return "Play 模式预览启动失败：" + (_playError ?? "未知原因");
+                        return "当前处于 Unity Play 模式，但活动场景不是专用 ACT 场景：窗口不会驱动其他场景对象；请退出 Play 后在专用 ACT 场景中开始预览。";
                     }
 
-                    if (_playHost != null)
-                    {
-                        return null;
-                    }
-
-                    return _playPreviewRequested ? "正在进入 Play 模式预览…" : "已进入 Play 模式（预览已挂起；退出 Play 后恢复 EditMode 预览）。";
+                    return "专用 ACT 场景未加载或不是当前活动场景：请先点击「进入 ACT 预览场景」进入专用场景后再选择目标并预览。";
                 }
 
                 if (_asset == null)
@@ -314,14 +293,14 @@ namespace PowerCellStudio.Editor.Act
                     return ActEditorValidation.BuildBlockReason(_problems);
                 }
 
-                if (_clone == null || _source == null)
+                if (_target == null)
                 {
-                    return "未选择预览目标：在「预览目标」里选择当前工作场景的 GameObject 或 Prefab 资产。";
+                    return "未选择预览目标：请在「预览目标」字段选择当前活动专用 ACT 场景中的 GameObject。";
                 }
 
-                if (_state == ActPreviewState.Error && !string.IsNullOrEmpty(_errorReason))
+                if (_rounds.Domain == ActPreviewDomain.Play && !_target.activeInHierarchy)
                 {
-                    return _errorReason;
+                    return "Play 模式预览要求目标处于激活状态（inactive 对象不会被真实 Unity 的生命周期驱动）：请在 Play 中选择激活的预览目标。";
                 }
 
                 return null;
@@ -329,8 +308,8 @@ namespace PowerCellStudio.Editor.Act
         }
 
         /// <summary>
-        /// 未选目标/未打开 Act/被阻塞时的引导文案；可操作时返回 null。
-        /// Guidance text when the preview needs a target/Act or is blocked; null when ready.
+        /// 未进入专用场景/未打开 Act/未选目标/被阻塞时的引导文案；可操作时返回 null。
+        /// Guidance text when the preview needs a dedicated scene/target/Act or is blocked; null when ready.
         /// </summary>
         public string Guidance
         {
@@ -341,9 +320,14 @@ namespace PowerCellStudio.Editor.Act
                     return null;
                 }
 
-                if (_playDomain)
+                if (!_rounds.IsDedicatedSceneActive)
                 {
-                    return _playHost == null && !_playHostFailed ? "正在进入 Play 模式预览…" : null;
+                    if (Application.isPlaying || _rounds.Domain == ActPreviewDomain.Play)
+                    {
+                        return "当前处于 Unity Play 模式，但活动场景不是专用 ACT 场景：请退出 Play 后在专用 ACT 场景里预览。";
+                    }
+
+                    return "请先点击「进入 ACT 预览场景」进入专用 ACT 场景后再选择目标并预览。";
                 }
 
                 if (_asset == null)
@@ -356,12 +340,12 @@ namespace PowerCellStudio.Editor.Act
                     return "✗ 预览已禁用：" + ActEditorValidation.BuildBlockReason(_problems);
                 }
 
-                if (_clone == null || _source == null)
+                if (_target == null)
                 {
-                    return "未选择预览目标：在「预览目标」选择当前工作场景的 GameObject 或 Prefab 资产。预览只克隆到隔离的 Act 预览场景，不会写入工作场景。";
+                    return "未选择预览目标：在「预览目标」中选择当前活动专用 ACT 场景里的 GameObject（含场景内 Prefab 实例）。";
                 }
 
-                if (_state == ActPreviewState.Error && !string.IsNullOrEmpty(_errorReason))
+                if (_rounds.PlaybackPhase == ActPreviewPlaybackPhase.Failed && !string.IsNullOrEmpty(_errorReason))
                 {
                     return "✗ 预览失败：" + _errorReason;
                 }
@@ -370,7 +354,7 @@ namespace PowerCellStudio.Editor.Act
             }
         }
 
-        /// <summary>是否存在阻塞整条预览的 Error（结构/全局错误）。节点局部 Error 只跳过该节点，不阻塞。</summary>
+        /// <summary>是否存在阻塞整条预览的 Error（Act 范围的结构/全局错误）。节点局部 Error 只跳过该节点，不阻塞。</summary>
         private static bool HasBlockingError(List<ActProblem> problems)
         {
             for (var i = 0; i < problems.Count; i++)
@@ -384,94 +368,26 @@ namespace PowerCellStudio.Editor.Act
             return false;
         }
 
-        // ------------------------------------------------------------------ 构造 / 场景
+        // ------------------------------------------------------------------ 配置 / 目标 / Act
 
-        /// <summary>创建 EditMode 预览控制器；构造后调用 <see cref="EnsurePreviewScene"/> 建立隔离预览场景（窗口 OnEnable 会立即调用）。</summary>
-        public ActPreviewController()
-        {
-            _previewScene = default(Scene);
-        }
-
-        /// <summary>
-        /// 建立隔离的 Unity 预览场景（名为「Act Preview」）、根、预览相机与灯光（若尚未建立）。不改变活动场景与已加载场景集合。
-        /// 返回预览场景是否可用。
-        /// </summary>
-        public bool EnsurePreviewScene()
-        {
-            if (_disposed || _playDomain)
-            {
-                return false;
-            }
-
-            if (_previewScene.IsValid())
-            {
-                if (_camera == null)
-                {
-                    _camera = FindPreviewCamera(_previewScene);
-                }
-
-                return true;
-            }
-
-            try
-            {
-                _previewScene = ActPreviewScene.Create(out _root, out _camera, out _light);
-                _previewSceneHandle = _previewScene.handle;
-                _renderDirty = true;
-                return _previewScene.IsValid();
-            }
-            catch (Exception exception)
-            {
-                _previewScene = default(Scene);
-                _previewSceneHandle = 0;
-                Debug.LogWarning("[ActPreviewController] 创建 Act 预览场景失败：" + exception.Message);
-                return false;
-            }
-        }
-
-        private static Camera FindPreviewCamera(Scene scene)
-        {
-            if (!scene.IsValid())
-            {
-                return null;
-            }
-
-            var roots = scene.GetRootGameObjects();
-            for (var i = 0; i < roots.Length; i++)
-            {
-                if (roots[i] == null)
-                {
-                    continue;
-                }
-
-                var camera = roots[i].GetComponent<Camera>();
-                if (camera != null)
-                {
-                    return camera;
-                }
-            }
-
-            return null;
-        }
-
-        /// <summary>为一次会话注入加载器（测试 fake 或宿主自定义）；传 null 恢复默认 UFlow 加载器入口。仅影响之后开始的会话/克隆。</summary>
+        /// <summary>为之后开始的会话注入加载器（测试 fake 或宿主自定义）；传 null 恢复默认加载器入口。不开始任何会话/轮。</summary>
         public void SetAssetLoader(IAssetLoader loader)
         {
             _injectedLoader = loader;
         }
 
-        // ------------------------------------------------------------------ Act / 源
-
         /// <summary>
-        /// 切换当前 Act：先停旧会话（退订、释放运行时与加载器、销毁克隆以取干净基准）、清事件日志、时间归 0，
-        /// 再按新资产校验决定可播/阻塞。传 null 清空 Act。不会修改资产。
+        /// 切换当前 Act：经轮次模型 ChangeAct 先结束并还原旧轮、清临时设施、时间归 0（目标若仍在当前专用场景则保留），
+        /// 再换引用并按新资产校验。同一引用走 <see cref="NotifyAssetEdited"/>；传 null 清空 Act。不修改资产。
         /// </summary>
         public void SetAsset(ActAsset asset)
         {
-            if (_playDomain)
+            if (_disposed)
             {
                 return;
             }
+
+            SyncDedicatedSceneState();
 
             if (ReferenceEquals(_asset, asset) && asset != null)
             {
@@ -479,384 +395,45 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            StopSessionInternal(false, true);
-            ClearEventLogInternal();
-
-            if (_transientAsset && _asset != null && !EditorUtility.IsPersistent(_asset))
+            var newToken = ActToken(asset);
+            var targetStillValid = _target != null && IsTargetInActiveDedicatedScene(_target);
+            var decision = _rounds.ChangeAct(newToken, targetStillValid);
+            if (decision.IsAccepted)
             {
-                UnityEngine.Object.DestroyImmediate(_asset);
-            }
+                Execute(decision);
+                if (!targetStillValid)
+                {
+                    _target = null;
+                }
 
-            _asset = asset;
-            _transientAsset = false;
-            _lastAssetSignature = asset == null ? null : Sign(asset);
-            _time = 0f;
-            _needsCloneRestore = false;
-            _evaluationStarted = false;
-            _errorReason = null;
-            _lastActionMessage = null;
-
-            // 克隆取新的初始基准（旧会话的 Keep/Animator 等残留不进入新 Act 的基线）。
-            if (_source != null && EnsurePreviewScene())
-            {
-                RebuildCloneInternal();
-            }
-
-            ValidateCurrent();
-            _state = HasBlockingError(_problems) || _state == ActPreviewState.Error ? ActPreviewState.Error : ActPreviewState.Idle;
-            _renderDirty = true;
-            RaiseChanged();
-        }
-
-        /// <summary>
-        /// 选择/切换预览目标（工作场景中的 GameObject 或 Prefab 资产）：先彻底停预览（停会话、清日志、时间 0），
-        /// 再在隔离预览场景里从源 Instantiate 一个克隆（源对象只读）。传 null 清除目标。
-        /// 返回是否成功选定合法源；失败时 <see cref="LastActionMessage"/> 给出原因。
-        /// </summary>
-        public bool SetSource(GameObject source)
-        {
-            if (_disposed || _playDomain)
-            {
-                return false;
-            }
-
-            if (_source != null && ReferenceEquals(_source, source) && _clone != null)
-            {
-                return RefreshClone();
-            }
-
-            if (source == null)
-            {
-                StopSessionInternal(false, true);
-                ClearEventLogInternal();
-                DestroyClone();
-                _source = null;
-                _sourceKind = ActPreviewSourceKind.None;
-                _time = 0f;
-                _evaluationStarted = false;
-                _needsCloneRestore = false;
+                _asset = asset;
+                _lastAssetSignature = asset == null ? null : Sign(asset);
                 _errorReason = null;
                 _lastActionMessage = null;
+                _time = 0f;
+                _evaluationStarted = false;
+                ClearEventLogInternal();
                 ValidateCurrent();
-                _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
-                FrameCamera();
-                _renderDirty = true;
-                RaiseChanged();
-                return true;
-            }
-
-            if (!TryValidateSource(source, out var kind, out var reason))
-            {
-                _lastActionMessage = reason;
-                return false;
-            }
-
-            if (!EnsurePreviewScene())
-            {
-                _lastActionMessage = "无法创建隔离的 Act 预览场景。";
-                return false;
-            }
-
-            StopSessionInternal(false, true);
-            ClearEventLogInternal();
-            DestroyClone();
-            _source = source;
-            _sourceKind = kind;
-            _time = 0f;
-            _evaluationStarted = false;
-            _needsCloneRestore = false;
-            _errorReason = null;
-            _lastActionMessage = null;
-
-            var clone = CreateCloneFromSource();
-            if (clone == null)
-            {
-                ValidateCurrent();
-                _state = ActPreviewState.Error;
-                _errorReason = "无法从预览源创建克隆：" + (source == null ? "(null)" : source.name);
-                RaiseChanged();
-                return false;
-            }
-
-            ValidateCurrent();
-            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
-            FrameCamera();
-            _renderDirty = true;
-            RaiseChanged();
-            return true;
-        }
-
-        /// <summary>按路径选择预览源（Prefab 资产路径或当前已加载场景对象按名字找不到时返回 false）。</summary>
-        public bool SetSourceByAssetPath(string assetPath)
-        {
-            if (_disposed || _playDomain || string.IsNullOrEmpty(assetPath))
-            {
-                return false;
-            }
-
-            var asset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
-            if (asset == null)
-            {
-                _lastActionMessage = "找不到 Prefab 资产：" + assetPath;
-                return false;
-            }
-
-            return SetSource(asset);
-        }
-
-        private static bool TryValidateSource(GameObject source, out ActPreviewSourceKind kind, out string reason)
-        {
-            kind = ActPreviewSourceKind.None;
-            reason = null;
-            if (source == null)
-            {
-                reason = "预览目标为空。";
-                return false;
-            }
-
-            if (EditorUtility.IsPersistent(source))
-            {
-                var path = AssetDatabase.GetAssetPath(source);
-                if (string.IsNullOrEmpty(path) || !(source is GameObject))
-                {
-                    reason = "预览目标只能是工作场景中的 GameObject 或 Prefab 资产。";
-                    return false;
-                }
-
-                var mainType = AssetDatabase.GetMainAssetTypeAtPath(path);
-                if (mainType != null && mainType != typeof(GameObject))
-                {
-                    reason = "预览目标不是 Prefab/GameObject 资产：" + path;
-                    return false;
-                }
-
-                kind = ActPreviewSourceKind.PrefabAsset;
-                return true;
-            }
-
-            if (!source.scene.IsValid())
-            {
-                reason = "预览目标不在有效场景中。";
-                return false;
-            }
-
-            if (EditorSceneManager.IsPreviewScene(source.scene))
-            {
-                reason = "不能选择预览场景内的对象作为预览目标；请选择工作场景中的对象或 Prefab 资产。";
-                return false;
-            }
-
-            kind = ActPreviewSourceKind.SceneObject;
-            return true;
-        }
-
-        /// <summary>
-        /// 重新从源对象克隆（「刷新克隆」）：停会话、清日志、时间 0、销毁旧克隆并按当前源重新 Instantiate（取最新源），
-        /// 再重新校验。源对象本身不被修改。
-        /// </summary>
-        public bool RefreshClone()
-        {
-            if (_disposed || _playDomain)
-            {
-                return false;
-            }
-
-            if (_source == null)
-            {
-                _lastActionMessage = "未选择预览目标，无法刷新克隆。";
-                return false;
-            }
-
-            if (!EnsurePreviewScene())
-            {
-                _lastActionMessage = "无法创建隔离的 Act 预览场景。";
-                return false;
-            }
-
-            StopSessionInternal(false, true);
-            ClearEventLogInternal();
-            DestroyClone();
-            _time = 0f;
-            _evaluationStarted = false;
-            _needsCloneRestore = false;
-            _errorReason = null;
-            _lastActionMessage = null;
-
-            if (CreateCloneFromSource() == null)
-            {
-                ValidateCurrent();
-                _state = ActPreviewState.Error;
-                _errorReason = "无法从预览源创建克隆。";
-                RaiseChanged();
-                return false;
-            }
-
-            ValidateCurrent();
-            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
-            FrameCamera();
-            _renderDirty = true;
-            RaiseChanged();
-            return true;
-        }
-
-        private ActRunner CreateRunnerOnClone(GameObject clone)
-        {
-            var runner = clone.GetComponent<ActRunner>();
-            if (runner == null)
-            {
-                runner = clone.AddComponent<ActRunner>();
-            }
-
-            runner.AutoUpdate = false;
-            runner.EditModePreviewGate = true;
-            runner.IgnoreTimeScale = true;
-            runner.Loop = _loop;
-            runner.Speed = _speed;
-            if (_injectedLoader != null)
-            {
-                runner.SetAssetLoader(_injectedLoader);
             }
             else
             {
-                runner.SetLoaderFactory(ActPreviewRuntimeHost.SpawnDefaultLoader, ActPreviewRuntimeHost.ReleaseDefaultLoader);
+                _asset = asset;
+                _lastAssetSignature = asset == null ? null : Sign(asset);
+                _errorReason = null;
+                ValidateCurrent();
             }
 
-            return runner;
-        }
-
-        /// <summary>在预览场景里从当前源 Instantiate 一个全新克隆并挂好 Runner/加载器/渲染层；返回克隆或 null。</summary>
-        private GameObject CreateCloneFromSource()
-        {
-            if (_source == null || !_previewScene.IsValid() || _root == null)
-            {
-                return null;
-            }
-
-            GameObject clone;
-            try
-            {
-                clone = UnityEngine.Object.Instantiate(_source, _root.transform, true);
-            }
-            catch (Exception exception)
-            {
-                Debug.LogWarning("[ActPreviewController] 克隆预览目标失败：" + exception.Message);
-                return null;
-            }
-
-            if (clone == null)
-            {
-                return null;
-            }
-
-            clone.name = _source.name + ActPreviewScene.CloneSuffix;
-            // 克隆子树放到专用渲染层：预览相机只渲染这一层，工作场景对象/其它场景对象不会混入预览画面，也不受其碰撞影响。
-            var transforms = clone.GetComponentsInChildren<Transform>(true);
-            for (var i = 0; i < transforms.Length; i++)
-            {
-                if (transforms[i] != null)
-                {
-                    transforms[i].gameObject.layer = ActPreviewScene.RenderLayer;
-                }
-            }
-
-            _clone = clone;
-            _runner = CreateRunnerOnClone(clone);
-            SubscribeRunner(_runner);
-            _liveSession = false;
-            return clone;
-        }
-
-        private void DestroyClone()
-        {
-            UnsubscribeRunner();
-            var clone = _clone;
-            _clone = null;
-            _runner = null;
-            _liveSession = false;
-            if (clone != null)
-            {
-                DestroyObject(clone);
-            }
-        }
-
-        private static void DestroyObject(UnityEngine.Object target)
-        {
-            if (target == null)
-            {
-                return;
-            }
-
-            if (Application.isPlaying)
-            {
-                UnityEngine.Object.Destroy(target);
-            }
-            else
-            {
-                UnityEngine.Object.DestroyImmediate(target);
-            }
-        }
-
-        /// <summary>销毁旧克隆并从源重新 Instantiate（取干净初始基准），不启动会话。成功后重新应用相机取景。</summary>
-        private void RebuildCloneInternal()
-        {
-            DestroyClone();
-            var clone = CreateCloneFromSource();
-            if (clone == null)
-            {
-                return;
-            }
-
-            FrameCamera();
-            _renderDirty = true;
-        }
-
-        // ------------------------------------------------------------------ 校验 / 编辑
-
-        private static string Sign(ActAsset asset)
-        {
-            try
-            {
-                return EditorJsonUtility.ToJson(asset);
-            }
-            catch (Exception)
-            {
-                return asset.GetInstanceID().ToString(CultureInfo.InvariantCulture);
-            }
-        }
-
-        private void ValidateCurrent()
-        {
-            _problems.Clear();
-            if (_asset == null)
-            {
-                return;
-            }
-
-            var target = _clone != null ? _clone : null;
-            List<ActProblem> problems;
-            try
-            {
-                problems = ActValidator.Validate(_asset, target);
-            }
-            catch (Exception exception)
-            {
-                _problems.Add(new ActProblem(ActProblemSeverity.Error, "校验异常：" + exception.Message));
-                return;
-            }
-
-            for (var i = 0; i < problems.Count; i++)
-            {
-                _problems.Add(problems[i]);
-            }
+            RaiseChanged();
         }
 
         /// <summary>
-        /// 窗口在每次校验/刷新时通知控制器：若 Act 数据自上次编译后发生变化，安全重建（校验 → 错误则停并阻塞；
-        /// 通过则重新克隆取干净基准并在原时间静默 Seek 重建，不保留半旧规划）；若同一 Act 引用但校验状态变化则刷新门禁。
+        /// 窗口在每次校验/刷新时通知控制器：同一 Act 数据签名变化时按最新数据重建会话（不保留半旧规划）：
+        /// 新数据有阻塞 Error → 结束并还原本轮（保留目标）、时间 0、转阻塞；通过 → 保持本轮与原基线，停旧会话并在原时间
+        /// （钳制到新时长）按新数据重启会话（原来暂停保持暂停、原来播放继续），不重取基线。无轮时只重校验。
         /// </summary>
         public void NotifyAssetEdited(ActAsset asset)
         {
-            if (_disposed || _playDomain)
+            if (_disposed)
             {
                 return;
             }
@@ -885,130 +462,384 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            // 数据未变：刷新校验（目标相关的校验可能变化，例如刚选目标或外部改了组件）。
-            var hadErrors = HasBlockingError(_problems);
+            var hadBlocking = HasBlockingError(_problems);
             var previousCount = _problems.Count;
             ValidateCurrent();
-            var hasErrors = HasBlockingError(_problems);
-            var stateWasError = _state == ActPreviewState.Error;
-            if (hasErrors)
+            var nowBlocking = HasBlockingError(_problems);
+            if (nowBlocking && _rounds.IsRoundOpen)
             {
-                if (!stateWasError || !hadErrors)
-                {
-                    StopSessionInternal(true, true);
-                    _errorReason = null;
-                    _evaluationStarted = false;
-                    _state = ActPreviewState.Error;
-                    RaiseChanged();
-                }
+                StopRoundBecauseBlocked();
+                return;
             }
-            else if (stateWasError && string.IsNullOrEmpty(_errorReason))
-            {
-                _state = ActPreviewState.Idle;
-                _needsCloneRestore = true;
-                RaiseChanged();
-            }
-            else if (previousCount != _problems.Count)
+
+            if (nowBlocking != hadBlocking || previousCount != _problems.Count)
             {
                 RaiseChanged();
             }
         }
 
-        private void HandleAssetMutated(string newSignature)
+        /// <summary>
+        /// 选择/切换预览目标（仅接受当前活动专用 ACT 场景里的 GameObject，含场景内 Prefab 实例）。
+        /// 传 null 走清目标规则。无效赋值被拒绝：不改旧目标、不结束/不还原当前有效轮、不动时间，原因写入
+        /// <see cref="LastActionMessage"/>。选另一个有效目标时经轮次模型先结束并还原旧目标、时间归 0；新目标到其首个
+        /// 有效播放/擦洗才取基线。仅选目标不取基线、不写目标。
+        /// </summary>
+        public bool SetTarget(GameObject target)
         {
-            var wasPlaying = _state == ActPreviewState.Playing || _state == ActPreviewState.Preparing;
-            var wasPaused = _state == ActPreviewState.Paused;
-            var wasError = _state == ActPreviewState.Error;
-            var hadLiveSession = _liveSession || wasPlaying || wasPaused;
-            var oldTime = _time;
-            _lastAssetSignature = newSignature;
-
-            // 1) 先校验（以当前克隆为目标；随后无论是否重建都会重新校验）。
-            var target = _clone != null ? _clone : null;
-            _problems.Clear();
-            var validation = ActValidator.Validate(_asset, target);
-            for (var i = 0; i < validation.Count; i++)
+            if (_disposed)
             {
-                _problems.Add(validation[i]);
+                return false;
             }
 
-            if (HasBlockingError(_problems))
+            SyncDedicatedSceneState();
+
+            if (target == null)
             {
-                // 新数据有 Error：停止并禁止继续预览；克隆重建回初始状态（不保留旧数据的部分写入）。
-                StopSessionInternal(true, true);
-                ClearEventLogInternal();
-                _time = 0f;
-                _evaluationStarted = false;
-                _needsCloneRestore = false;
-                _errorReason = null;
-                _state = ActPreviewState.Error;
-                _renderDirty = true;
+                return ClearTarget();
+            }
+
+            if (!TryValidateTarget(target, out var reason))
+            {
+                var rejected = _rounds.RejectTargetAssignment(reason);
+                _lastActionMessage = rejected.Reason ?? reason;
                 RaiseChanged();
-                return;
+                return false;
             }
 
-            if (_clone == null)
+            var token = TargetToken(target);
+            if (string.Equals(_rounds.TargetToken, token, StringComparison.Ordinal) && ReferenceEquals(_target, target))
             {
-                _state = ActPreviewState.Idle;
-                _errorReason = null;
-                RaiseChanged();
-                return;
+                return true;
             }
 
-            if (!hadLiveSession)
+            var decision = _rounds.SelectTarget(token);
+            if (decision.IsRejected)
             {
-                // 空闲/已播完状态下的数据修改：只需重校验并准备干净基准；若之前是运行错误态，重建克隆恢复初始。
-                if (wasError)
-                {
-                    StopSessionInternal(true, true);
-                    _time = 0f;
-                    _evaluationStarted = false;
-                    _needsCloneRestore = false;
-                }
-
-                _errorReason = null;
-                _state = ActPreviewState.Idle;
+                _lastActionMessage = decision.Reason;
                 RaiseChanged();
-                return;
+                return false;
             }
 
-            // 2) 正在播放/暂停/准备中：安全重建——销毁旧会话与旧克隆（避免旧数据的 Keep/Animator/基线残留），
-            //    以新数据重新编译，并在原时间静默 Seek（原时间钳制到新时长）重建；播放中的继续播放，暂停中的保持暂停。
-            DestroyClone();
-            var clone = CreateCloneFromSource();
-            ClearEventLogInternal();
+            if (decision.IsUnchanged)
+            {
+                return true;
+            }
+
+            Execute(decision);
+            // 命令执行完才替换真实引用：RestoreBaseline 仍作用于旧目标；ClearTarget 命令不会在 SelectTarget 出现。
+            _target = target;
             _time = 0f;
             _evaluationStarted = false;
-            _needsCloneRestore = false;
             _errorReason = null;
-            if (clone == null)
-            {
-                _state = ActPreviewState.Error;
-                _errorReason = "Act 修改后重建预览克隆失败。";
-                RaiseChanged();
-                return;
-            }
-
-            FrameCamera();
-            var clamped = Mathf.Clamp(oldTime, 0f, Mathf.Max(0f, _asset.Duration));
-            _pendingApplyTime = clamped;
-            _pendingResume = wasPlaying;
-            StartSessionInternal();
-            if (_state == ActPreviewState.Playing && (_pendingApplyTime.HasValue || _pendingScrubFrom.HasValue))
-            {
-                // 同步就绪：立即应用 pending（Seek + 暂停/继续）；异步准备时等 Started 回调再应用。
-                ApplyPendingAfterStart();
-            }
-
-            _renderDirty = true;
+            _lastActionMessage = null;
+            ClearEventLogInternal();
+            ValidateCurrent();
             RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// 清空预览目标：有未结束本轮时先结束、清理临时设施、按基线还原旧目标、时间归 0、再清目标；空闲有目标时只归零并清目标；
+        /// 无目标时幂等空操作。保留当前 Act。
+        /// </summary>
+        public bool ClearTarget()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            SyncDedicatedSceneState();
+
+            var decision = _rounds.ClearTarget();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            _target = null;
+            _time = 0f;
+            _evaluationStarted = false;
+            _errorReason = null;
+            _lastActionMessage = null;
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        // ------------------------------------------------------------------ 结束/切换入口（09：全部真实入口共用的收口）
+
+        /// <summary>
+        /// 专用 ACT 场景路径被有效修改前的收口入口（06 的窗口路径设置入口使用）：经轮次模型
+        /// <see cref="ActPreviewRoundModel.ChangeScenePath"/> 结束并还原本轮、清理临时设施、时间归 0、清空目标并标记场景
+        /// 非活动，保留当前 Act；旧路径下已加载的场景留在原地但不再被认作专用场景。无轮/无目标且已非活动时幂等空操作。
+        /// 本方法不修改设置资产本身（调用方在确认有效且将生效前调用；直接改设置后的下一次 Sync 也会检测路径变化并收口）。
+        /// </summary>
+        public bool ChangeScenePath()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var decision = _rounds.ChangeScenePath();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            FinishCloseoutState();
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// 切走专用 ACT 场景（另一个场景成为活动场景）。经轮次模型 LeaveDedicatedScene 结束并还原旧轮、清理临时设施、
+        /// 时间归 0、清空目标、保留当前 Act；重复调用/已非活动时幂等空操作。真实场景事件由窗口接线；也可直接用于测试或宿主。
+        /// </summary>
+        public bool LeaveDedicatedScene()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var decision = _rounds.LeaveDedicatedScene();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            FinishCloseoutState();
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// 关闭/卸载专用 ACT 场景（场景仍有效可写时调用，如 <c>EditorSceneManager.sceneClosing</c>）：经轮次模型
+        /// CloseDedicatedScene 先结束并还原旧轮（时机早于场景卸载，目标根仍可写）、清理临时设施、时间归 0、清空目标、保留当前 Act。
+        /// 之后场景卸载/活动切换事件再走幂等 <see cref="SyncDedicatedSceneState"/> 即可。重复调用幂等。
+        /// </summary>
+        public bool CloseDedicatedScene()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var decision = _rounds.CloseDedicatedScene();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            FinishCloseoutState();
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// 关闭窗口入口（窗口 <c>OnDisable</c> 等）：经轮次模型 CloseWindow 结束并还原本轮、清理临时设施（临时 Runner 移除/
+        /// 已有 Runner 接管撤销）、时间归 0、清空目标，保留当前 Act；并无条件做一次幂等兜底清理（即使模型返回 Unchanged）。
+        /// </summary>
+        public bool CloseWindow()
+        {
+            return CloseOutWindow(ActPreviewRoundAction.CloseWindow);
+        }
+
+        /// <summary>正常脚本重载入口（<c>AssemblyReloadEvents.beforeAssemblyReload</c>）：与关窗相同的同步收口（结束并还原、
+        /// 清理临时设施、时间归 0、清空目标、保留当前 Act），不做保存/资产刷新/弹窗；重复调用幂等。</summary>
+        public bool ReloadScripts()
+        {
+            return CloseOutWindow(ActPreviewRoundAction.ReloadScripts);
+        }
+
+        /// <summary>清理窗口入口（Dispose / 异常路径）：与关窗相同的收口，并无条件幂等清理残留预览设施。</summary>
+        public bool CleanupWindow()
+        {
+            return CloseOutWindow(ActPreviewRoundAction.CleanupWindow);
+        }
+
+        private bool CloseOutWindow(ActPreviewRoundAction action)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            ActPreviewRoundDecision decision;
+            switch (action)
+            {
+                case ActPreviewRoundAction.CloseWindow:
+                    decision = _rounds.CloseWindow();
+                    break;
+                case ActPreviewRoundAction.ReloadScripts:
+                    decision = _rounds.ReloadScripts();
+                    break;
+                case ActPreviewRoundAction.CleanupWindow:
+                    decision = _rounds.CleanupWindow();
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(action), "未知的关窗/清理动作：" + action);
+            }
+
+            if (decision.IsAccepted)
+            {
+                Execute(decision);
+            }
+
+            // 无条件兜底：模型认为无轮无目标（Unchanged）时也要释放可能残留的临时 Runner/接管/订阅/基线。
+            ReleasePreviewFacilities();
+            _time = 0f;
+            _evaluationStarted = false;
+            _hasPendingApply = false;
+            _errorReason = null;
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return decision.IsAccepted;
+        }
+
+        /// <summary>
+        /// 进入 Play 域前的域中性入口（ticket 10 在 <c>playModeStateChanged</c>/进入 Play 前调用；09 不实现真实 Play 申请/进入）：
+        /// EditMode 下若本轮未结束，先结束会话、清理临时设施、按基线还原目标根、时间归 0、清日志，并保留目标选择；然后切到 Play 域。
+        /// 仅选目标/无轮时只切域并保留目标，不取基线、不还原、不自动开始播放。
+        /// </summary>
+        public bool EnterPlay()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            SyncDedicatedSceneState();
+            var decision = _rounds.EnterPlay();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            var hadRound = decision.HasCommand(ActPreviewRoundCommand.EndRound);
+            Execute(decision);
+            _hasPendingApply = false;
+            _errorReason = null;
+            _lastActionMessage = null;
+            if (hadRound)
+            {
+                _time = 0f;
+                _evaluationStarted = false;
+                ClearEventLogInternal();
+            }
+
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        /// <summary>
+        /// 退出 Play 域的域中性收口入口（ticket 10 在退出 Play 后调用；09 不实现真实 Play 退出）：无论此前是否播放/暂停/自然播完，
+        /// 都按模型 ExitPlay 结束 Play 域内的本轮（不套快照还原，Unity 退出 Play 自己回滚场景）、清理临时设施、时间归 0、清日志；
+        /// 目标若仍是专用场景里存在的同一对象（<paramref name="targetStillValid"/>）则保留，否则清空；不自动再播、不取基线。
+        /// 当前不在 Play 域时幂等空操作（不结束/不还原已有 EditMode 轮）。
+        /// </summary>
+        public bool ExitPlay(bool targetStillValid = true)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var decision = _rounds.ExitPlay(targetStillValid);
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            if (!targetStillValid)
+            {
+                _target = null;
+            }
+
+            _time = 0f;
+            _evaluationStarted = false;
+            _hasPendingApply = false;
+            _errorReason = null;
+            _lastActionMessage = null;
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+            return true;
+        }
+
+        private bool TryValidateTarget(GameObject target, out string reason)
+        {
+            reason = null;
+            if (target == null)
+            {
+                reason = "预览目标为空。";
+                return false;
+            }
+
+            if (EditorUtility.IsPersistent(target) || AssetDatabase.Contains(target))
+            {
+                reason = "Project 中的 Prefab/资产不能作为预览目标：请把对象放进专用 ACT 场景并拖入场景实例。";
+                return false;
+            }
+
+            if (!target.scene.IsValid() || EditorSceneManager.IsPreviewScene(target.scene))
+            {
+                reason = "预览目标不在有效的场景中（预览场景/Prefab 预览对象不能作为预览目标）。";
+                return false;
+            }
+
+            if (!ActPreviewSceneService.TryGetActiveDedicatedScene(out var activeScene))
+            {
+                reason = "专用 ACT 场景未加载或不是当前活动场景：请先点击「进入 ACT 预览场景」后再选择预览目标。";
+                return false;
+            }
+
+            if (target.scene.handle != activeScene.handle)
+            {
+                reason = "只能选择当前活动专用 ACT 场景里的 GameObject（其他场景对象和 Project 中的 Prefab 资产不能作为预览目标，当前目标保持不变）。";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsTargetInActiveDedicatedScene(GameObject target)
+        {
+            if (target == null)
+            {
+                return false;
+            }
+
+            if (!ActPreviewSceneService.TryGetActiveDedicatedScene(out var scene))
+            {
+                return false;
+            }
+
+            return target.scene.IsValid() && target.scene.handle == scene.handle;
         }
 
         // ------------------------------------------------------------------ 播放控制
 
         /// <summary>
-        /// 播放/继续：空闲时从 0 开始新一轮（先清事件日志并确保克隆重置到初始状态）；暂停时从当前时间继续；
-        /// 门禁不通过（未选目标/未打开 Act/有 Error/正在加载）时拒绝并写入 <see cref="LastActionMessage"/>，不抛异常。
+        /// 播放/继续/完成态重播。无未结束本轮时：先取本轮基线（真实目标根完整可序列化状态）再开轮，从 0 推进；
+        /// 暂停中：继续（同一轮、原基线、不归零）；自然播完/失败后：同一轮从 0 重播（不重取基线、不还原）；正在播放时幂等。
+        /// 门禁拒绝（未进入/未选目标/未打开 Act/阻塞 Error）不开始轮、不改旧状态。
         /// </summary>
         public bool Play()
         {
@@ -1017,120 +848,132 @@ namespace PowerCellStudio.Editor.Act
                 return false;
             }
 
-            if (_playDomain)
-            {
-                return PlayPlayDomain();
-            }
-
+            SyncDedicatedSceneState();
             EnsureAssetCurrent();
 
-            if (_state == ActPreviewState.Playing || _state == ActPreviewState.Preparing)
+            var gate = BuildActionGate();
+            var beforeOpen = _rounds.IsRoundOpen;
+            var beforePhase = _rounds.PlaybackPhase;
+            var decision = _rounds.Play(gate);
+            if (decision.IsRejected)
             {
-                return true;
-            }
-
-            if (_state == ActPreviewState.Paused && _runner != null && _liveSession)
-            {
-                var reason = GateReason;
-                if (reason != null)
-                {
-                    _lastActionMessage = reason;
-                    return false;
-                }
-
-                _runner.Resume();
-                if (_runner.State == ActRunnerState.Playing)
-                {
-                    _state = ActPreviewState.Playing;
-                    _needsCloneRestore = false;
-                    RaiseChanged();
-                    return true;
-                }
-
-                _lastActionMessage = _errorReason ?? "无法继续预览。";
+                _lastActionMessage = decision.Reason;
+                RaiseChanged();
                 return false;
             }
 
-            var gate = GateReason;
-            if (gate != null)
+            if (decision.IsUnchanged)
             {
-                _lastActionMessage = gate;
-                return false;
+                // 正在播放时重复播放：幂等保持（不取基线、不归零、不清日志）。
+                return beforeOpen && beforePhase == ActPreviewPlaybackPhase.Playing;
             }
 
             _lastActionMessage = null;
-            if (_needsCloneRestore && _source != null)
+            var ok = true;
+            if (!beforeOpen)
             {
-                RebuildCloneInternal();
+                Execute(decision); // CaptureBaseline → StartRound
+                ok = _runner != null && _runner.State != ActRunnerState.Error;
+            }
+            else
+            {
+                Execute(decision); // Paused: KeepRound；Completed/Failed: KeepRound → ResetTimeToZero
+                if (beforePhase == ActPreviewPlaybackPhase.Paused)
+                {
+                    ok = ResumeRunnerSession();
+                }
+                else
+                {
+                    ClearEventLogInternal();
+                    ok = RestartRunnerSessionFromZero();
+                }
             }
 
-            _needsCloneRestore = false;
-            _errorReason = null;
-            _time = 0f;
-            _evaluationStarted = false;
-            _pendingApplyTime = null;
-            ClearEventLogInternal();
-            return StartSessionInternal();
+            AdoptRunnerProblems();
+            if (_runner != null)
+            {
+                _time = _runner.CurrentTime;
+            }
+
+            RaiseChanged();
+            return ok;
         }
 
-        /// <summary>暂停：仅 Playing 时生效（时间与自动推进停止，可在当前时间擦洗或继续）；其它状态幂等忽略。</summary>
-        public void Pause()
+        /// <summary>暂停：仅本轮正在播放（非 Preparing）时生效；保持本轮与原基线，不归零、不还原。</summary>
+        public bool Pause()
         {
             if (_disposed)
             {
-                return;
+                return false;
             }
 
-            if (_playDomain)
+            SyncDedicatedSceneState();
+            EnsureAssetCurrent();
+
+            if (!_rounds.IsRoundOpen || _rounds.PlaybackPhase != ActPreviewPlaybackPhase.Playing)
             {
-                var playRunner = _playHost == null ? null : _playHost.Runner;
-                if (playRunner != null && playRunner.State == ActRunnerState.Playing)
+                return false;
+            }
+
+            if (_runner != null && _runner.State == ActRunnerState.Preparing)
+            {
+                // 与旧预览一致：异步准备阶段忽略暂停（就绪后才进入可暂停的 Playing）。
+                return false;
+            }
+
+            var decision = _rounds.Pause();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
+            if (_runner != null)
+            {
+                if (_runner.State == ActRunnerState.Playing)
                 {
-                    playRunner.Pause();
-                    _state = MapRunnerState(playRunner.State);
-                    RaiseChanged();
+                    _runner.Pause();
                 }
 
-                return;
+                _time = _runner.CurrentTime;
             }
 
-            if (_state != ActPreviewState.Playing || _runner == null)
-            {
-                return;
-            }
-
-            _runner.Pause();
-            _time = _runner.CurrentTime;
-            _state = _runner.State == ActRunnerState.Paused ? ActPreviewState.Paused : _state;
             RaiseChanged();
+            return true;
         }
 
         /// <summary>
-        /// 停止：停会话、清日志、时间归 0，并重建克隆以恢复初始状态（Transform/数值/Animator 等全部回到初始；若校验有 Error 则仍为阻塞态）。
-        /// 幂等；可在任意状态调用。
+        /// 停止：仅本轮未结束时生效。按序结束会话 → 清理临时设施（退订/移除临时 Runner/撤销接管）→ 按本轮基线还原目标根 →
+        /// 时间归 0 → 保留目标；目标与 Act 保留，下一轮首次有效动作才重新取基线。重复停止/无轮停止幂等。
         /// </summary>
-        public void Stop()
+        public bool Stop()
         {
-            if (_disposed || _playDomain)
+            if (_disposed)
             {
-                return;
+                return false;
             }
 
-            StopSessionInternal(true, true);
+            SyncDedicatedSceneState();
+            EnsureAssetCurrent();
+
+            var decision = _rounds.Stop();
+            if (!decision.IsAccepted)
+            {
+                return false;
+            }
+
+            Execute(decision);
             _time = 0f;
             _evaluationStarted = false;
-            _needsCloneRestore = false;
-            _pendingApplyTime = null;
             _errorReason = null;
             _lastActionMessage = null;
             ClearEventLogInternal();
             ValidateCurrent();
-            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
-            _renderDirty = true;
             RaiseChanged();
+            return true;
         }
 
-        /// <summary>设置循环开关；立即作用于当前会话，并在下一轮播放/重建时保持。</summary>
+        /// <summary>设置循环开关：立即作用于当前 Runner（若在轮中），并作为后续轮设置；不开始轮、不取基线、不切轮。</summary>
         public void SetLoop(bool loop)
         {
             if (_disposed)
@@ -1138,19 +981,20 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
+            SyncDedicatedSceneState();
             _loop = loop;
-            if (_playDomain)
+            if (_rounds.IsRoundOpen)
             {
-                if (_playHost != null && _playHost.Runner != null)
+                var decision = _rounds.SetLoop(loop);
+                if (decision.IsAccepted)
                 {
-                    _playHost.Runner.Loop = loop;
+                    Execute(decision);
                 }
-
-                RaiseChanged();
-                return;
             }
 
-            if (_runner != null)
+            // 只有本轮未结束时才把循环/速度写进 Runner（临时或已接管）；尚未开始的预览设置只保存在控制器，
+            // 不得提前篡改目标上已有 ActRunner 的 Inspector 原值（接管在首个有效动作时才记录/应用）。
+            if (_runner != null && _rounds.IsRoundOpen)
             {
                 _runner.Loop = loop;
             }
@@ -1158,7 +1002,7 @@ namespace PowerCellStudio.Editor.Act
             RaiseChanged();
         }
 
-        /// <summary>设置速度倍率（钳制到 [0.1, 8]；非法值回退 1）；只缩放时间步长，不改变节点区间与拉伸率。</summary>
+        /// <summary>设置速度倍率（钳制到 [0.1, 8]；NaN/无穷回退 1）：立即作用于当前 Runner，并作为后续轮设置；不开始轮、不取基线。</summary>
         public void SetSpeed(float speed)
         {
             if (_disposed)
@@ -1166,24 +1010,23 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
+            SyncDedicatedSceneState();
             if (float.IsNaN(speed) || float.IsInfinity(speed))
             {
                 speed = 1f;
             }
 
             _speed = Mathf.Clamp(speed, MinSpeed, MaxSpeed);
-            if (_playDomain)
+            if (_rounds.IsRoundOpen)
             {
-                if (_playHost != null && _playHost.Runner != null)
+                var decision = _rounds.SetSpeed(_speed);
+                if (decision.IsAccepted)
                 {
-                    _playHost.Runner.Speed = _speed;
+                    Execute(decision);
                 }
-
-                RaiseChanged();
-                return;
             }
 
-            if (_runner != null)
+            if (_runner != null && _rounds.IsRoundOpen)
             {
                 _runner.Speed = _speed;
             }
@@ -1192,36 +1035,30 @@ namespace PowerCellStudio.Editor.Act
         }
 
         /// <summary>
-        /// 编辑器预览的 Seek/擦洗：立即把克隆求值到目标时间（钳制 0..Duration）。空闲时创建暂停会话并从 0 静默重建到目标；
-        /// 播放中先暂停自动推进再 Seek（随后可按播放/继续从该时间恢复）；暂停中直接 Seek。只把本次从旧时间到新时间真正越过的
-        /// 事件键边界写入日志（反向擦洗越过同样记录并标反向），不重放历史、不调用业务订阅者。
+        /// 编辑预览的擦洗：立即把真实目标求值到目标时间（钳制 0..Duration）。无未结束本轮时先取基线开轮（暂停态停在目标时间）；
+        /// 本轮已开（含完成/失败态）保持同一轮与原基线，不重取、不还原。只把本次从旧时间到新时间真正越过的
+        /// 事件键边界写入日志（反向擦洗同样记录并标反向），不重放历史、不调用业务订阅者。
         /// </summary>
-        public bool Seek(float time)
+        public bool ScrubTo(float time)
         {
             if (_disposed)
             {
                 return false;
             }
 
-            if (_playDomain)
-            {
-                return SeekPlayDomain(time);
-            }
-
+            SyncDedicatedSceneState();
             EnsureAssetCurrent();
-            var gate = GateReason;
-            if (gate != null)
+
+            var gate = BuildActionGate();
+            if (gate.IsBlocked || !_rounds.IsDedicatedSceneActive || _target == null || _asset == null)
             {
-                _lastActionMessage = gate;
+                var rejected = _rounds.Scrub(gate);
+                _lastActionMessage = rejected.Reason;
+                RaiseChanged();
                 return false;
             }
 
-            if (_clone == null || _asset == null)
-            {
-                return false;
-            }
-
-            var duration = _asset.Duration;
+            var duration = Duration;
             if (float.IsNaN(time) || time < 0f)
             {
                 time = 0f;
@@ -1233,331 +1070,155 @@ namespace PowerCellStudio.Editor.Act
 
             if (duration <= 0f)
             {
-                // 空 Act：没有可求值的内容，时间固定 0。
-                _time = 0f;
-                _state = ActPreviewState.Idle;
                 _lastActionMessage = "当前 Act 时长为 0，没有可擦洗的内容。";
                 RaiseChanged();
-                return true;
+                return false;
             }
 
+            var oldPhase = _rounds.PlaybackPhase;
             var oldTime = _time;
             var wasEvaluated = _evaluationStarted;
-            var wasPlaying = _state == ActPreviewState.Playing || _state == ActPreviewState.Preparing;
+            var beforeOpen = _rounds.IsRoundOpen;
 
-            if (_state == ActPreviewState.Playing && _runner != null)
+            var decision = _rounds.Scrub(gate);
+            if (!decision.IsAccepted)
             {
-                _runner.Pause();
-                _state = ActPreviewState.Paused;
-            }
-
-            if (_state == ActPreviewState.Preparing)
-            {
-                // 尚在异步准备：取消本次准备，改以暂停会话从目标时间重建（同步路径；若新会话仍需异步，等 Started 再应用）。
-                StopRunnerSessionOnly();
-                _state = ActPreviewState.Idle;
-            }
-
-            var hadLive = _liveSession && _runner != null && (_runner.State == ActRunnerState.Paused || _runner.State == ActRunnerState.Playing);
-            if (!hadLive)
-            {
-                if (_state == ActPreviewState.Error)
-                {
-                    // 运行时/准备错误：先清错并重建干净克隆再试。
-                    StopSessionInternal(true, false);
-                }
-
-                if (_needsCloneRestore || _clone == null)
-                {
-                    RebuildCloneInternal();
-                    _needsCloneRestore = false;
-                }
-
-                _pendingApplyTime = time;
-                _pendingResume = false;
-                _pendingScrubFrom = oldTime;
-                StartSessionInternal();
-                if (_state == ActPreviewState.Playing)
-                {
-                    // 同步就绪：立即应用 pending（Seek + 暂停）。
-                    ApplyPendingAfterStart();
-                }
-
-                if (_state == ActPreviewState.Error)
-                {
-                    _lastActionMessage = GateReason ?? _errorReason ?? "无法擦洗预览。";
-                    return false;
-                }
-
-                return _state == ActPreviewState.Paused || _state == ActPreviewState.Playing || _state == ActPreviewState.Preparing;
-            }
-
-            if (_runner == null)
-            {
+                _lastActionMessage = decision.Reason;
+                RaiseChanged();
                 return false;
             }
 
-            if (_runner.State != ActRunnerState.Paused)
+            _lastActionMessage = null;
+            var wasPlaying = oldPhase == ActPreviewPlaybackPhase.Playing;
+            var includeAtFrom = !wasEvaluated;
+
+            if (!beforeOpen)
             {
-                if (_runner.State == ActRunnerState.Playing)
-                {
-                    _runner.Pause();
-                }
-                else
-                {
-                    return false;
-                }
-            }
-
-            var ok = _runner.Seek(time, false);
-            if (!ok)
-            {
-                AdoptRuntimeFailure();
-                return false;
-            }
-
-            AdoptRunnerProblems();
-            _time = _runner.CurrentTime;
-            _evaluationStarted = true;
-            LogScrubCrossings(oldTime, _time, !wasEvaluated, wasPlaying);
-            _needsCloneRestore = false;
-            _state = ActPreviewState.Paused;
-            _renderDirty = true;
-            RaiseChanged();
-            return true;
-        }
-
-        /// <summary>Seek 的别名（播放头擦洗语义一致）。Alias of <see cref="Seek(float)"/> for scrubbing.</summary>
-        public bool ScrubTo(float time) => Seek(time);
-
-        /// <summary>
-        /// Play 域隔离预览下的擦洗：暂停真实 Runner 并静默 Seek 到目标时间（不补发进入事件/冲量），
-        /// 克隆立即求值到该时刻，随后可用 <see cref="Play"/> 从该时刻继续。
-        /// </summary>
-        public bool SeekPlayDomain(float time)
-        {
-            if (_disposed || !_playDomain)
-            {
-                return false;
-            }
-
-            var host = _playHost;
-            var runner = host == null ? null : host.Runner;
-            if (runner == null || !host.Succeeded)
-            {
-                _lastActionMessage = GateReason ?? "Play 模式预览尚未就绪。";
-                return false;
-            }
-
-            var duration = runner.Duration;
-            if (float.IsNaN(time) || time < 0f)
-            {
-                time = 0f;
-            }
-            else if (time > duration)
-            {
-                time = duration;
-            }
-
-            if (runner.State == ActRunnerState.Preparing)
-            {
-                // 资源尚在异步准备：记下目标时间，等真实 Runner 进入 Playing 后立即暂停并 Seek 到该时间。
-                _pendingPlayScrub = time;
-                _lastActionMessage = null;
-                return true;
-            }
-
-            if (runner.State == ActRunnerState.Error)
-            {
-                _lastActionMessage = string.IsNullOrEmpty(runner.LastError) ? "Play 模式预览运行失败。" : runner.LastError;
-                return false;
-            }
-
-            if (runner.State == ActRunnerState.Idle)
-            {
-                // 已播完 / 尚未开始：从头重建隔离宿主（干净克隆与干净基准）后暂停在目标时间。
-                _pendingPlayScrub = null;
-                if (!RestartPlayHostFromCurrent())
-                {
-                    return false;
-                }
-
-                runner = _playHost == null ? null : _playHost.Runner;
+                _time = 0f;
+                _evaluationStarted = false;
+                Execute(decision); // CaptureBaseline → StartRound
+                var runner = _runner;
                 if (runner == null)
                 {
                     return false;
                 }
-            }
 
-            if (runner.State == ActRunnerState.Playing)
-            {
-                runner.Pause();
-            }
+                if (runner.State == ActRunnerState.Error)
+                {
+                    AdoptRunnerProblems();
+                    return false;
+                }
 
-            if (!runner.Seek(time, false))
-            {
-                _lastActionMessage = string.IsNullOrEmpty(runner.LastError) ? "Play 模式预览擦洗失败。" : runner.LastError;
-                return false;
-            }
-
-            _playCompleted = false;
-            _playTime = runner.CurrentTime;
-            _state = ActPreviewState.Paused;
-            _lastActionMessage = null;
-            _renderDirty = true;
-            RaiseChanged();
-            return true;
-        }
-
-        /// <summary>
-        /// Play 域预览的播放/继续：Playing/Preparing 直接视为成功；Paused 时恢复真实 Runner；
-        /// 已自然播完（Idle）时重新开始一轮（从时间 0 重建真实会话）。
-        /// </summary>
-        private bool PlayPlayDomain()
-        {
-            var host = _playHost;
-            var runner = host == null ? null : host.Runner;
-            if (runner == null || !host.Succeeded)
-            {
-                _lastActionMessage = GateReason ?? "Play 模式预览尚未就绪。";
-                return false;
-            }
-
-            if (runner.State == ActRunnerState.Playing || runner.State == ActRunnerState.Preparing)
-            {
-                _state = MapRunnerState(runner.State);
-                return true;
-            }
-
-            if (runner.State == ActRunnerState.Paused)
-            {
-                runner.Resume();
                 if (runner.State == ActRunnerState.Playing)
                 {
-                    _pendingPlayScrub = null;
-                    _playCompleted = false;
-                    _state = ActPreviewState.Playing;
-                    _lastActionMessage = null;
+                    runner.Pause();
+                    if (!runner.Seek(time, false))
+                    {
+                        AdoptRuntimeFailure();
+                        return false;
+                    }
+
+                    AdoptRunnerProblems();
+                    _time = runner.CurrentTime;
+                    _evaluationStarted = true;
+                    LogScrubCrossings(oldTime, _time, includeAtFrom, wasPlaying);
                     RaiseChanged();
                     return true;
                 }
-            }
-            else if (runner.State == ActRunnerState.Idle && _asset != null)
-            {
-                _playCompleted = false;
-                if (RestartPlayHostFromCurrent())
+
+                if (runner.State == ActRunnerState.Preparing)
                 {
-                    _lastActionMessage = null;
+                    SetPendingApply(time, oldTime, includeAtFrom, true, false);
+                    RaiseChanged();
                     return true;
+                }
+
+                // 空 Act 在 Play 内同步完成（时长 <= 0 已提前拒绝）；其它同步终态按失败处理。
+                AdoptRunnerProblems();
+                RaiseChanged();
+                return false;
+            }
+
+            // 本轮已开：KeepRound，不重取基线、不还原。
+            Execute(decision);
+            var live = _runner;
+            if (live == null)
+            {
+                return false;
+            }
+
+            if (live.State == ActRunnerState.Preparing || live.State == ActRunnerState.Idle || live.State == ActRunnerState.Error)
+            {
+                // 取消/结束旧会话（旧准备或完成/失败态的旧会话），用同一 Runner 按新数据新开一次会话；仍是同一轮、原基线。
+                if (live.State == ActRunnerState.Preparing)
+                {
+                    live.Stop();
+                }
+
+                var played = live.Play(_asset);
+                AdoptRunnerProblems();
+                if (!played || live.State == ActRunnerState.Error)
+                {
+                    AdoptRuntimeFailure();
+                    return false;
                 }
             }
 
-            _lastActionMessage = string.IsNullOrEmpty(runner.LastError)
-                ? "无法继续 Play 模式预览。"
-                : runner.LastError;
+            if (live.State == ActRunnerState.Playing)
+            {
+                live.Pause();
+            }
+
+            if (live.State == ActRunnerState.Paused)
+            {
+                if (!live.Seek(time, false))
+                {
+                    AdoptRuntimeFailure();
+                    return false;
+                }
+
+                AdoptRunnerProblems();
+                _time = live.CurrentTime;
+                _evaluationStarted = true;
+                LogScrubCrossings(oldTime, _time, includeAtFrom, wasPlaying);
+                RaiseChanged();
+                return true;
+            }
+
+            if (live.State == ActRunnerState.Preparing)
+            {
+                SetPendingApply(time, oldTime, includeAtFrom, true, false);
+                RaiseChanged();
+                return true;
+            }
+
+            AdoptRunnerProblems();
+            RaiseChanged();
             return false;
         }
 
-        /// <summary>
-        /// Play 域：销毁当前宿主并按当前源/Act 重新启动一轮隔离预览（新克隆 + 新 Runner，取干净初始基准），
-        /// 用于自然播完后的重新播放与播放头擦洗重建。返回是否成功启动。
-        /// </summary>
-        private bool RestartPlayHostFromCurrent()
-        {
-            var oldHost = _playHost;
-            if (oldHost != null)
-            {
-                var oldRunner = oldHost.Runner;
-                if (oldRunner != null)
-                {
-                    oldRunner.StateChanged -= HandlePlayRunnerStateChanged;
-                    oldRunner.EventRaised -= HandlePlayRunnerEventRaised;
-                    oldRunner.Completed -= HandlePlayRunnerCompleted;
-                }
+        /// <summary><see cref="ScrubTo(float)"/> 的别名（播放头擦洗语义一致）。Alias of <see cref="ScrubTo(float)"/>.</summary>
+        public bool Seek(float time) => ScrubTo(time);
 
-                try
-                {
-                    oldHost.Dispose();
-                }
-                catch (Exception exception)
-                {
-                    Debug.LogException(exception);
-                }
-
-                _playHost = null;
-            }
-
-            _playHostFailed = false;
-            _playError = null;
-            _playCompleted = false;
-            _playTime = 0f;
-            _problems.Clear();
-
-            var source = _source;
-            var asset = _asset;
-            if (source == null || asset == null)
-            {
-                _state = ActPreviewState.Error;
-                _errorReason = "找不到预览源或 Act，无法重新开始 Play 模式预览。";
-                RaiseChanged();
-                return false;
-            }
-
-            ActPreviewRuntimeHost host;
-            try
-            {
-                host = ActPreviewRuntimeHost.Start(source, asset, null, null, null, null, null, _loop, _speed);
-            }
-            catch (Exception exception)
-            {
-                _state = ActPreviewState.Error;
-                _playError = "重新开始 Play 模式预览失败：" + exception.Message;
-                RaiseChanged();
-                return false;
-            }
-
-            _playHost = host;
-            var runner = host.Runner;
-            if (runner != null)
-            {
-                runner.StateChanged += HandlePlayRunnerStateChanged;
-                runner.EventRaised += HandlePlayRunnerEventRaised;
-                runner.Completed += HandlePlayRunnerCompleted;
-                for (var i = 0; i < runner.Problems.Count; i++)
-                {
-                    _problems.Add(runner.Problems[i]);
-                }
-            }
-
-            host.ApplyRenderLayer(ActPreviewScene.RenderLayer);
-            EnsureRenderTexture(320, 200);
-            host.FrameCamera();
-
-            if (!host.Succeeded)
-            {
-                _state = ActPreviewState.Error;
-                _errorReason = runner != null && !string.IsNullOrEmpty(runner.LastError)
-                    ? runner.LastError
-                    : "Play 模式预览启动失败。";
-                _renderDirty = true;
-                RaiseChanged();
-                return false;
-            }
-
-            _state = MapRunnerState(host.RunnerState);
-            _renderDirty = true;
-            RaiseChanged();
-            return true;
-        }
-
-        /// <summary>
-        /// 手动推进（真实时钟由窗口经 <see cref="EditorUpdate"/> 喂入；测试直接调用）：仅 Playing 时把 <paramref name="deltaTime"/> 秒
-        /// 交给 Runner（Runner 再乘 Speed 并处理 Loop/自然完成）。非 Playing 忽略。
-        /// </summary>
+        /// <summary>推进一帧预览时间（仅本轮 Playing 且 Runner 正在播放时有效）；不会取基线、还原或重建。</summary>
         public void Tick(float deltaTime)
         {
-            if (_disposed || _playDomain || _state != ActPreviewState.Playing || _runner == null)
+            if (_disposed || _rounds.PlaybackPhase != ActPreviewPlaybackPhase.Playing)
             {
+                return;
+            }
+
+            var runner = _runner;
+            if (runner == null || runner.State != ActRunnerState.Playing)
+            {
+                return;
+            }
+
+            if (_rounds.Domain == ActPreviewDomain.Play && Application.isPlaying)
+            {
+                // Play 域由真实 PlayerLoop（ActRunner.Update/FixedUpdate，AutoUpdate=true）驱动：这里只读同步时间，
+                // 绝不再次调用 runner.Tick，避免双驱动。窗口时钟/外部调用 Tick 都走这一只读分支。
+                _time = runner.CurrentTime;
                 return;
             }
 
@@ -1566,41 +1227,28 @@ namespace PowerCellStudio.Editor.Act
                 deltaTime = 0f;
             }
 
-            _runner.Tick(deltaTime);
+            runner.Tick(deltaTime);
             _evaluationStarted = true;
-            // 运行期节点钩子异常会被内核降级为节点局部 Error（该节点被跳过，会话继续）；每帧同步问题列表，
-            // 使窗口能及时把该节点标红并在校验摘要/属性面板列出。
             AdoptRunnerProblems();
 
-            if (!ReferenceEquals(_runner, null))
+            if (_runner == null)
             {
-                if (_runner.State == ActRunnerState.Error)
-                {
-                    AdoptRuntimeFailure();
-                    return;
-                }
-
-                _time = _runner.CurrentTime;
-                if (_runner.State == ActRunnerState.Idle)
-                {
-                    // 自然播完（非循环）：停在末尾，克隆保留末态；下次 Play/Seek 前会重建克隆恢复初始基准。
-                    _state = ActPreviewState.Idle;
-                    _liveSession = false;
-                    _needsCloneRestore = true;
-                    _errorReason = null;
-                    _renderDirty = true;
-                    RaiseChanged();
-                    return;
-                }
-
-                _renderDirty = true;
-                RaiseChanged();
+                return;
             }
+
+            if (_runner.State == ActRunnerState.Error)
+            {
+                AdoptRuntimeFailure();
+                return;
+            }
+
+            _time = _runner.CurrentTime;
+            RaiseChanged();
         }
 
         /// <summary>
-        /// 由窗口的真实编辑器时钟回调调用（<c>EditorApplication.update</c>）：EditMode 下把真实流逝秒数喂给 <see cref="Tick"/>；
-        /// Play 域下等待 <c>Application.isPlaying</c> 后启动隔离宿主、读取真实运行时状态并按需请求退出。
+        /// 由窗口的真实编辑器时钟回调调用（<c>EditorApplication.update</c>）：先同步专用场景活动状态，EditMode 下把真实流逝
+        /// 秒数喂给 <see cref="Tick"/>（仅本轮 Playing）。
         /// </summary>
         public void EditorUpdate(float realDeltaSeconds)
         {
@@ -1609,15 +1257,221 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            if (_playDomain)
+            SyncDedicatedSceneState();
+            if (_rounds.Domain == ActPreviewDomain.Play && Application.isPlaying)
             {
-                EditorUpdatePlayDomain(realDeltaSeconds);
+                SyncPlayDomainTimeFromRunner();
                 return;
             }
 
-            if (_state == ActPreviewState.Playing)
+            if (_rounds.PlaybackPhase == ActPreviewPlaybackPhase.Playing)
             {
                 Tick(realDeltaSeconds);
+            }
+        }
+
+        /// <summary>
+        /// Play 域只读同步：从真实 <see cref="ActRunner"/> 读当前时间刷新读数（不推进 Runner、不分配、不扫场景）。
+        /// 自然播完/失败由 Runner 事件更新阶段与时间；此处只覆盖 Playing/Paused 的连续时间。
+        /// </summary>
+        private void SyncPlayDomainTimeFromRunner()
+        {
+            if (_rounds.PlaybackPhase != ActPreviewPlaybackPhase.Playing && _rounds.PlaybackPhase != ActPreviewPlaybackPhase.Paused)
+            {
+                return;
+            }
+
+            var runner = _runner;
+            if (runner == null)
+            {
+                return;
+            }
+
+            var time = runner.CurrentTime;
+            if (float.IsNaN(time) || Mathf.Abs(time - _time) < 1e-5f)
+            {
+                return;
+            }
+
+            _time = time;
+            RaiseChanged();
+        }
+
+        /// <summary>
+        /// 读取真实活动场景并与轮次模型的专用场景活动状态对齐：进入/切走/关闭专用场景时分别经模型
+        /// <see cref="ActPreviewRoundModel.EnterDedicatedScene"/> 或 <see cref="ActPreviewRoundModel.LeaveDedicatedScene"/>
+        /// 执行其命令（切走时结束并还原、归零、清目标、保留 Act）。同时把已销毁或已移出活动专用场景的目标按清目标收口。
+        /// 返回是否发生了变化。幂等且只在状态变化时执行命令。
+        /// </summary>
+        public bool SyncDedicatedSceneState()
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var changed = false;
+
+            // 路径变化兜底：即使调用方直接改 ActEditorSettings（未先经 ChangeScenePath 入口），下一次 Sync 也能识别
+            // 生效路径变化并走模型的 ChangeScenePath（结束并还原旧轮、清理临时设施、归零、清目标、保留 Act、场景失活）。
+            var currentPath = ActPreviewSceneService.GetDedicatedScenePath();
+            if (!string.Equals(currentPath, _dedicatedScenePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _dedicatedScenePath = currentPath;
+                var pathDecision = _rounds.ChangeScenePath();
+                if (pathDecision.IsAccepted)
+                {
+                    Execute(pathDecision);
+                    FinishCloseoutState();
+                    ClearEventLogInternal();
+                    ValidateCurrent();
+                    RaiseChanged();
+                    changed = true;
+                }
+            }
+
+            var active = ActPreviewSceneService.IsDedicatedSceneActive;
+            if (active != _rounds.IsDedicatedSceneActive)
+            {
+                var decision = active ? _rounds.EnterDedicatedScene() : _rounds.LeaveDedicatedScene();
+                if (decision.IsAccepted)
+                {
+                    Execute(decision);
+                    FinishCloseoutState();
+                    ClearEventLogInternal();
+                    ValidateCurrent();
+                    RaiseChanged();
+                    changed = true;
+                }
+            }
+
+            if (_rounds.TargetToken != null && (_target == null || !IsTargetInActiveDedicatedScene(_target)))
+            {
+                var decision = _rounds.ClearTarget();
+                if (decision.IsAccepted)
+                {
+                    Execute(decision);
+                    _target = null;
+                    FinishCloseoutState();
+                    _lastActionMessage = "预览目标已销毁或已移出当前活动专用 ACT 场景，已清空目标。";
+                    ClearEventLogInternal();
+                    ValidateCurrent();
+                    RaiseChanged();
+                    changed = true;
+                }
+            }
+
+            return changed;
+        }
+
+        /// <summary>结束/离场类决策执行后的统一瞬时状态复位（不写目标、不清 Act/目标引用——引用由命令决定）。</summary>
+        private void FinishCloseoutState()
+        {
+            _time = 0f;
+            _evaluationStarted = false;
+            _hasPendingApply = false;
+            _errorReason = null;
+            _lastActionMessage = null;
+        }
+
+        /// <summary>清空可见事件日志（UI「清空日志」按钮）；不修改 Act 数据。</summary>
+        public void ClearEventLog()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ClearEventLogInternal();
+            RaiseChanged();
+        }
+
+        /// <summary>
+        /// 彻底释放：经轮次模型 CleanupWindow 结束并还原本轮（有轮时）、清理临时 Runner/接管/订阅、归零、清目标，并兜底清理
+        /// 可能残留的临时设施；幂等。窗口关闭、脚本重载、异常路径调用。
+        /// </summary>
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                SyncDedicatedSceneState();
+                var decision = _rounds.CleanupWindow();
+                if (decision.IsAccepted)
+                {
+                    Execute(decision);
+                }
+
+                // 无条件幂等兜底：即使模型认为无轮无目标（Unchanged），也撤销预览自己的订阅、移除临时 Runner、
+                // 还原已有 Runner 接管设置/补写重建实例，并按仍保留的基线（若有）做最后一次还原。
+                ReleasePreviewFacilities();
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("[ActPreviewController] 释放预览时发生异常：" + exception.Message);
+            }
+            finally
+            {
+                _hasPendingApply = false;
+                _target = null;
+                _asset = null;
+                _runner = null;
+                _baseline = null;
+                _runnerIsTemporary = false;
+                _runnerTakenOver = false;
+                _runnerTakeover = default(RunnerTakeover);
+                _problems.Clear();
+                _events.Clear();
+                _logVersion++;
+                _lastActionMessage = null;
+                _errorReason = null;
+                _time = 0f;
+                _evaluationStarted = false;
+                _disposed = true;
+            }
+        }
+
+        // ------------------------------------------------------------------ 校验 / 编辑
+
+        private static string Sign(ActAsset asset)
+        {
+            try
+            {
+                return EditorJsonUtility.ToJson(asset);
+            }
+            catch (Exception)
+            {
+                return asset.GetInstanceID().ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private void ValidateCurrent()
+        {
+            _problems.Clear();
+            if (_asset == null)
+            {
+                return;
+            }
+
+            var target = _target != null ? _target : null;
+            List<ActProblem> problems;
+            try
+            {
+                problems = ActValidator.Validate(_asset, target);
+            }
+            catch (Exception exception)
+            {
+                _problems.Add(new ActProblem(ActProblemSeverity.Error, "校验异常：" + exception.Message));
+                return;
+            }
+
+            for (var i = 0; i < problems.Count; i++)
+            {
+                _problems.Add(problems[i]);
             }
         }
 
@@ -1635,7 +1489,752 @@ namespace PowerCellStudio.Editor.Act
             }
         }
 
-        // ------------------------------------------------------------------ 会话内部
+        private ActPreviewActionGate BuildActionGate()
+        {
+            if (HasBlockingError(_problems))
+            {
+                return ActPreviewActionGate.Blocked(ActEditorValidation.BuildBlockReason(_problems));
+            }
+
+            return ActPreviewActionGate.Allowed;
+        }
+
+        private void HandleAssetMutated(string newSignature)
+        {
+            _lastAssetSignature = newSignature;
+            var wasOpen = _rounds.IsRoundOpen;
+            var oldPhase = _rounds.PlaybackPhase;
+            var oldTime = _time;
+
+            ValidateCurrent();
+            if (HasBlockingError(_problems))
+            {
+                if (wasOpen)
+                {
+                    var stopDecision = _rounds.Stop();
+                    if (stopDecision.IsAccepted)
+                    {
+                        Execute(stopDecision);
+                    }
+
+                    _time = 0f;
+                    _evaluationStarted = false;
+                    ClearEventLogInternal();
+                }
+
+                _hasPendingApply = false;
+                _errorReason = null;
+                _lastActionMessage = null;
+                ValidateCurrent();
+                RaiseChanged();
+                return;
+            }
+
+            if (!wasOpen)
+            {
+                _hasPendingApply = false;
+                _errorReason = null;
+                RaiseChanged();
+                return;
+            }
+
+            if (oldPhase != ActPreviewPlaybackPhase.Playing && oldPhase != ActPreviewPlaybackPhase.Paused)
+            {
+                // 自然播完/失败/已停止的轮没有活跃的求值会话需要按新数据重建：只更新校验与门禁。
+                _hasPendingApply = false;
+                _errorReason = null;
+                RaiseChanged();
+                return;
+            }
+
+            var wasPaused = oldPhase == ActPreviewPlaybackPhase.Paused;
+            var runner = _runner;
+            if (runner == null)
+            {
+                RaiseChanged();
+                return;
+            }
+
+            var clamped = Mathf.Clamp(oldTime, 0f, Mathf.Max(0f, Duration));
+            ClearEventLogInternal();
+            _hasPendingApply = false;
+            _time = 0f;
+            _evaluationStarted = false;
+            _errorReason = null;
+
+            if (runner.State != ActRunnerState.Idle)
+            {
+                runner.Stop();
+            }
+
+            var played = runner.Play(_asset);
+            AdoptRunnerProblems();
+            if (!played || runner.State == ActRunnerState.Error)
+            {
+                if (_rounds.IsRoundOpen)
+                {
+                    _rounds.NotifyPlaybackFailed(_roundSerialAtStart);
+                }
+
+                _errorReason = !string.IsNullOrEmpty(runner.LastError) ? runner.LastError : "Act 修改后重建预览会话失败。";
+                _lastActionMessage = _errorReason;
+                RaiseChanged();
+                return;
+            }
+
+            if (runner.State == ActRunnerState.Playing)
+            {
+                if (clamped > 0f)
+                {
+                    if (!runner.Seek(clamped, false))
+                    {
+                        AdoptRuntimeFailure();
+                        return;
+                    }
+
+                    _time = runner.CurrentTime;
+                    _evaluationStarted = true;
+                }
+
+                if (wasPaused)
+                {
+                    runner.Pause();
+                    _time = runner.CurrentTime;
+                }
+                else
+                {
+                    _time = runner.CurrentTime;
+                }
+            }
+            else if (runner.State == ActRunnerState.Preparing)
+            {
+                SetPendingApply(clamped, 0f, true, false, !wasPaused);
+            }
+            else
+            {
+                _time = runner.CurrentTime;
+            }
+
+            RaiseChanged();
+        }
+
+        private void StopRoundBecauseBlocked()
+        {
+            var decision = _rounds.Stop();
+            if (decision.IsAccepted)
+            {
+                Execute(decision);
+            }
+
+            _time = 0f;
+            _evaluationStarted = false;
+            _hasPendingApply = false;
+            _errorReason = null;
+            _lastActionMessage = null;
+            ClearEventLogInternal();
+            ValidateCurrent();
+            RaiseChanged();
+        }
+
+        // ------------------------------------------------------------------ 单一命令执行器
+
+        /// <summary>
+        /// 按序执行轮次模型的副作用命令；只有 Accepted 决策才会进入。所有入口都只通过这里落副作用，
+        /// 后续 08/09 的结束入口与边界修正也复用同一执行器。
+        /// </summary>
+        private void Execute(ActPreviewRoundDecision decision)
+        {
+            if (decision == null || !decision.IsAccepted)
+            {
+                return;
+            }
+
+            var commands = decision.Commands;
+            for (var i = 0; i < commands.Count; i++)
+            {
+                switch (commands[i])
+                {
+                    case ActPreviewRoundCommand.CaptureBaseline:
+                        CaptureBaseline();
+                        break;
+                    case ActPreviewRoundCommand.StartRound:
+                        StartRound(decision.After.RoundSerial);
+                        break;
+                    case ActPreviewRoundCommand.KeepRound:
+                        break;
+                    case ActPreviewRoundCommand.EndRound:
+                        EndRound();
+                        break;
+                    case ActPreviewRoundCommand.CleanupTemporaryFacilities:
+                        CleanupTemporaryFacilities();
+                        break;
+                    case ActPreviewRoundCommand.RestoreBaseline:
+                        RestoreBaseline();
+                        break;
+                    case ActPreviewRoundCommand.ResetTimeToZero:
+                        ResetTimeToZero();
+                        break;
+                    case ActPreviewRoundCommand.ClearTarget:
+                        ClearTargetReference();
+                        break;
+                    case ActPreviewRoundCommand.KeepTarget:
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(decision), "未知的预览轮次命令：" + commands[i]);
+                }
+            }
+
+            // 模型故意不发 RestoreBaseline 的路径（退出 Play、Play 域内切走/关窗/改路径）：只丢弃基线，不做快照还原，
+            // 由 Unity 退出 Play 自行回滚场景；清理命令已尽量恢复活实例，这里清掉不再适用的接管记录。
+            if (decision.HasCommand(ActPreviewRoundCommand.EndRound) && !decision.HasCommand(ActPreviewRoundCommand.RestoreBaseline))
+            {
+                _baseline = null;
+            }
+
+            if (decision.HasCommand(ActPreviewRoundCommand.CleanupTemporaryFacilities) &&
+                !decision.HasCommand(ActPreviewRoundCommand.RestoreBaseline) &&
+                !decision.HasCommand(ActPreviewRoundCommand.StartRound))
+            {
+                ClearTakeoverRecord();
+            }
+        }
+
+        private void CaptureBaseline()
+        {
+            var target = _target;
+            if (target == null)
+            {
+                _baseline = null;
+                Debug.LogWarning("[ActPreviewController] 取轮初基线时目标为空，本轮无可还原基线。");
+                return;
+            }
+
+            // 临时 Runner 在 StartRound 才挂载；这里再显式排除一次作为双重保险（已有 Runner 是基线组成部分，不能排除）。
+            _baseline = ActPreviewRootSnapshot.Capture(target, exclude: _runner != null && _runnerIsTemporary ? _runner : null);
+            MarkSceneDirty(target);
+        }
+
+        private void StartRound(int roundSerial)
+        {
+            _roundSerialAtStart = roundSerial;
+            _errorReason = null;
+            _lastActionMessage = null;
+            _hasPendingApply = false;
+            _time = 0f;
+            _evaluationStarted = false;
+            ClearEventLogInternal();
+
+            var target = _target;
+            if (target == null)
+            {
+                _errorReason = "预览目标已不存在，无法开始本轮。";
+                _lastActionMessage = _errorReason;
+                return;
+            }
+
+            var runner = target.GetComponent<ActRunner>();
+            if (runner == null)
+            {
+                try
+                {
+                    runner = target.AddComponent<ActRunner>();
+                }
+                catch (Exception exception)
+                {
+                    _errorReason = "无法在预览目标上挂载 ActRunner：" + exception.Message;
+                    _lastActionMessage = _errorReason;
+                    Debug.LogWarning("[ActPreviewController] " + _errorReason);
+                    return;
+                }
+
+                if (runner == null)
+                {
+                    _errorReason = "无法在预览目标上挂载 ActRunner。";
+                    _lastActionMessage = _errorReason;
+                    return;
+                }
+
+                // 临时附件：不显示在 Inspector、不保存进场景文件、不进 Build；停止/清理时 DestroyImmediate 移除。
+                runner.hideFlags = HideFlags.HideInInspector | HideFlags.DontSaveInEditor | HideFlags.DontSaveInBuild;
+                _runnerIsTemporary = true;
+                _runnerTakenOver = false;
+            }
+            else
+            {
+                _runnerIsTemporary = false;
+                _runnerTakeover = CaptureTakeover(runner);
+                _runnerTakenOver = true;
+                // 无条件停掉它可能存在的原播放会话（Idle 时 Stop 幂等、不派发 StateChanged；已完成态会归零时间/清空残留会话）。
+                // 停原会话时临时屏蔽预览回调，避免把这次同步 StateChanged(Idle) 当成预览状态变化。
+                _ignoreRunnerCallbacks = true;
+                try
+                {
+                    runner.Stop();
+                }
+                finally
+                {
+                    _ignoreRunnerCallbacks = false;
+                }
+            }
+
+            _runner = runner;
+            SubscribeRunner(runner);
+            if (_rounds.Domain == ActPreviewDomain.Play)
+            {
+                // Play 域：真实 Unity 生命周期驱动（AutoUpdate=true，真实 Time.deltaTime/FixedUpdate，PlayModeOnly 节点真实执行）。
+                // 已有 ActRunner 若原本 enabled=false，临时启用让 Update/FixedUpdate 真正运行；结束接管时 RestoreTakeover 还原原值。
+                runner.AutoUpdate = true;
+                runner.EditModePreviewGate = false;
+                runner.IgnoreTimeScale = false;
+                if (!_runnerIsTemporary && !runner.enabled)
+                {
+                    runner.enabled = true;
+                }
+            }
+            else
+            {
+                runner.AutoUpdate = false;
+                runner.EditModePreviewGate = true;
+                runner.IgnoreTimeScale = true;
+            }
+
+            runner.Loop = _loop;
+            runner.Speed = _speed;
+            // 只有预览临时挂载的 Runner 才由控制器配置 loader；已有 Runner 的 loader 配置（注入/工厂/自有）没有公开的
+            // 无损读取口，接管时不覆盖它，也不在结束时 Dispose（Stop 归还自有 loader 是 ActRunner 原有语义）。
+            if (_runnerIsTemporary)
+            {
+                if (_injectedLoader != null)
+                {
+                    runner.SetAssetLoader(_injectedLoader);
+                }
+                else
+                {
+                    runner.SetLoaderFactory(ActPreviewDefaultLoader.Spawn, ActPreviewDefaultLoader.Release);
+                }
+            }
+
+            MarkSceneDirty(target);
+
+            // 本轮的序号已在调用前记录：空 Act / 准备失败可能在 Play 内同步触发 Completed/Failed 回调。
+            runner.Play(_asset);
+            AdoptRunnerProblems();
+            if (runner.State != ActRunnerState.Error)
+            {
+                _time = runner.CurrentTime;
+            }
+        }
+
+        private void EndRound()
+        {
+            var runner = _runner;
+            if (runner == null)
+            {
+                return;
+            }
+
+            _ignoreRunnerCallbacks = true;
+            try
+            {
+                // 无条件的幂等停止：自然播完后 Runner.State 已是 Idle 但 CurrentTime 仍停在 Duration，
+                // 也必须停掉预览会话（不派发事件）并把时间归 0。
+                runner.Stop();
+            }
+            finally
+            {
+                _ignoreRunnerCallbacks = false;
+            }
+
+            _hasPendingApply = false;
+        }
+
+        private void CleanupTemporaryFacilities()
+        {
+            _hasPendingApply = false;
+            var runner = _runner;
+            _runner = null;
+            if (runner != null)
+            {
+                UnsubscribeRunner(runner);
+                _ignoreRunnerCallbacks = true;
+                try
+                {
+                    runner.Stop();
+                }
+                catch (Exception exception)
+                {
+                    Debug.LogWarning("[ActPreviewController] 停止 Runner 会话时发生异常：" + exception.Message);
+                }
+                finally
+                {
+                    _ignoreRunnerCallbacks = false;
+                }
+
+                if (_runnerIsTemporary)
+                {
+                    // 临时附件：直接从场景对象移除（不经过 Undo.AddComponent/RecordObject，不产生 Undo 条目）。
+                    // EditMode 立即销毁；Play 域用 Unity 标准的帧末 Destroy（不销毁正在运行场景对象的立即销毁风险），
+                    // 并在退出 Play 时由 Unity 自身回滚/销毁；RestoreBaseline 的兜底清理也会处理仍挂着的临时组件。
+                    try
+                    {
+                        if (Application.isPlaying)
+                        {
+                            UnityEngine.Object.Destroy(runner);
+                        }
+                        else
+                        {
+                            UnityEngine.Object.DestroyImmediate(runner);
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        Debug.LogWarning("[ActPreviewController] 移除临时 ActRunner 失败：" + exception.Message);
+                    }
+                }
+                else if (_runnerTakenOver)
+                {
+                    RestoreTakeover(runner, _runnerTakeover);
+                }
+            }
+
+            _runnerIsTemporary = false;
+            // 已有 Runner 的接管记录保留到本决策末尾：若轮中用户删掉了原 Runner，根快照会在 RestoreBaseline 重建新实例，
+            // 由 ReapplyTakeoverAfterRestore 补写接管前设置；没有 RestoreBaseline 的路径在 Execute 收尾清掉记录。
+        }
+
+        private void ClearTakeoverRecord()
+        {
+            _runnerTakenOver = false;
+            _runnerTakeover = default(RunnerTakeover);
+        }
+
+        /// <summary>
+        /// 根快照还原之后补写一次接管设置：同实例时是幂等复写（Cleanup 已恢复过）；原 Runner 被用户删掉并由快照重建时，
+        /// 把快照无法保存的接管前设置（如 EditModePreviewGate 自动属性）与启用/循环/速度等写回活实例。
+        /// </summary>
+        private void ReapplyTakeoverAfterRestore()
+        {
+            if (!_runnerTakenOver)
+            {
+                return;
+            }
+
+            var takeover = _runnerTakeover;
+            ClearTakeoverRecord();
+            var target = _target;
+            if (target == null)
+            {
+                return;
+            }
+
+            ActRunner live;
+            try
+            {
+                live = target.GetComponent<ActRunner>();
+            }
+            catch (Exception)
+            {
+                live = null;
+            }
+
+            if (live != null)
+            {
+                RestoreTakeover(live, takeover);
+            }
+        }
+
+        private static RunnerTakeover CaptureTakeover(ActRunner runner)
+        {
+            return new RunnerTakeover
+            {
+                Loop = runner.Loop,
+                Speed = runner.Speed,
+                Enabled = runner.enabled,
+                AutoUpdate = runner.AutoUpdate,
+                IgnoreTimeScale = runner.IgnoreTimeScale,
+                EditModePreviewGate = runner.EditModePreviewGate
+            };
+        }
+
+        private void RestoreTakeover(ActRunner runner, RunnerTakeover takeover)
+        {
+            if (runner == null)
+            {
+                return;
+            }
+
+            try
+            {
+                runner.Stop();
+
+                runner.Loop = takeover.Loop;
+                runner.Speed = takeover.Speed;
+                runner.AutoUpdate = takeover.AutoUpdate;
+                runner.IgnoreTimeScale = takeover.IgnoreTimeScale;
+                runner.EditModePreviewGate = takeover.EditModePreviewGate;
+                runner.enabled = takeover.Enabled;
+            }
+            catch (Exception exception)
+            {
+                Debug.LogWarning("[ActPreviewController] 恢复已有 ActRunner 的接管前设置时发生异常：" + exception.Message);
+            }
+        }
+
+        private void RestoreBaseline()
+        {
+            var snapshot = _baseline;
+            _baseline = null;
+            if (snapshot != null)
+            {
+                if (!snapshot.IsTargetAlive)
+                {
+                    // 目标在轮中已被销毁：无法还原，安全丢弃基线（不抛异常、不打断窗口）。
+                }
+                else
+                {
+                    snapshot.Restore();
+                }
+            }
+
+            // 根快照可能重建了轮中被用户删掉的已有 ActRunner 实例：把接管前设置补写回活实例。
+            ReapplyTakeoverAfterRestore();
+        }
+
+        /// <summary>
+        /// 无条件幂等兜底清理：撤销预览订阅、停会话、移除临时 Runner / 撤销已有 Runner 接管并补写重建实例，
+        /// 再对仍保留的基线做一次还原。供 Dispose / 关窗 / 异常路径重复调用。
+        /// </summary>
+        private void ReleasePreviewFacilities()
+        {
+            _hasPendingApply = false;
+            if (_runner != null || _runnerIsTemporary || _runnerTakenOver)
+            {
+                CleanupTemporaryFacilities();
+            }
+
+            if (_baseline != null)
+            {
+                RestoreBaseline();
+            }
+
+            ClearTakeoverRecord();
+            _runner = null;
+            _runnerIsTemporary = false;
+        }
+
+        private void ResetTimeToZero()
+        {
+            _time = 0f;
+            _evaluationStarted = false;
+            _hasPendingApply = false;
+        }
+
+        private void ClearTargetReference()
+        {
+            _target = null;
+        }
+
+        private static readonly List<EventBoundary> BoundaryBuffer = new List<EventBoundary>();
+
+        private void MarkSceneDirty(GameObject target)
+        {
+            if (target == null)
+            {
+                return;
+            }
+
+            // Play 域没有编辑器 Undo/标脏语义：不对运行时副本调用 MarkSceneDirty（退出由 Unity 自行回滚场景）。
+            if (Application.isPlaying)
+            {
+                return;
+            }
+
+            var scene = target.scene;
+            if (scene.IsValid() && scene.isLoaded)
+            {
+                EditorSceneManager.MarkSceneDirty(scene);
+            }
+        }
+
+        // ------------------------------------------------------------------ Runner 会话辅助
+
+        private bool ResumeRunnerSession()
+        {
+            var runner = _runner;
+            if (runner == null)
+            {
+                return false;
+            }
+
+            if (_hasPendingApply)
+            {
+                // 仍在异步准备：准备完成后 Seek 到目标时间再继续播放。
+                _pendingApplyResume = true;
+                return true;
+            }
+
+            switch (runner.State)
+            {
+                case ActRunnerState.Playing:
+                    return true;
+                case ActRunnerState.Paused:
+                    runner.Resume();
+                    _time = runner.CurrentTime;
+                    return runner.State == ActRunnerState.Playing;
+                case ActRunnerState.Preparing:
+                    return true;
+                default:
+                    // 本轮阶段为 Paused 但 Runner 会话已不在（异常恢复）：在同一轮/原基线上按当前时间重启会话。
+                    return StartRunnerAtCurrentTime(_time, true);
+            }
+        }
+
+        private bool RestartRunnerSessionFromZero()
+        {
+            var runner = _runner;
+            if (runner == null)
+            {
+                return false;
+            }
+
+            if (runner.State != ActRunnerState.Idle)
+            {
+                runner.Stop();
+            }
+
+            var played = runner.Play(_asset);
+            AdoptRunnerProblems();
+            if (!played || runner.State == ActRunnerState.Error)
+            {
+                AdoptRuntimeFailure();
+                return false;
+            }
+
+            _time = runner.CurrentTime;
+            return true;
+        }
+
+        private bool StartRunnerAtCurrentTime(float time, bool play)
+        {
+            var runner = _runner;
+            if (runner == null)
+            {
+                return false;
+            }
+
+            if (runner.State != ActRunnerState.Idle)
+            {
+                runner.Stop();
+            }
+
+            var played = runner.Play(_asset);
+            AdoptRunnerProblems();
+            if (!played || runner.State == ActRunnerState.Error)
+            {
+                AdoptRuntimeFailure();
+                return false;
+            }
+
+            var clamped = Mathf.Clamp(time, 0f, Mathf.Max(0f, Duration));
+            if (runner.State == ActRunnerState.Playing)
+            {
+                if (!play)
+                {
+                    runner.Pause();
+                }
+
+                if (clamped > 0f)
+                {
+                    if (!runner.Seek(clamped, false))
+                    {
+                        AdoptRuntimeFailure();
+                        return false;
+                    }
+                }
+
+                _time = runner.CurrentTime;
+                _evaluationStarted = clamped > 0f || _evaluationStarted;
+            }
+            else if (runner.State == ActRunnerState.Preparing)
+            {
+                SetPendingApply(clamped, 0f, true, false, play);
+            }
+
+            return true;
+        }
+
+        private void SetPendingApply(float time, float from, bool includeAtFrom, bool logCrossings, bool resume)
+        {
+            _hasPendingApply = true;
+            _pendingApplyTime = time;
+            _pendingApplyFrom = from;
+            _pendingApplyIncludeAtFrom = includeAtFrom;
+            _pendingApplyLogCrossings = logCrossings;
+            _pendingApplyResume = resume;
+        }
+
+        private void ApplyPendingApply()
+        {
+            if (!_hasPendingApply)
+            {
+                return;
+            }
+
+            var runner = _runner;
+            if (runner == null || runner.State == ActRunnerState.Error)
+            {
+                _hasPendingApply = false;
+                return;
+            }
+
+            if (runner.State != ActRunnerState.Playing && runner.State != ActRunnerState.Paused)
+            {
+                return;
+            }
+
+            var time = _pendingApplyTime;
+            var from = _pendingApplyFrom;
+            var includeAtFrom = _pendingApplyIncludeAtFrom;
+            var logCrossings = _pendingApplyLogCrossings;
+            var resume = _pendingApplyResume;
+            _hasPendingApply = false;
+
+            var needsSeek = time > 0f || from > 0f || logCrossings;
+            if (needsSeek)
+            {
+                if (!runner.Seek(time, false))
+                {
+                    AdoptRuntimeFailure();
+                    return;
+                }
+
+                _time = runner.CurrentTime;
+                _evaluationStarted = true;
+                if (logCrossings)
+                {
+                    LogScrubCrossings(from, _time, includeAtFrom, false);
+                }
+            }
+            else
+            {
+                _time = 0f;
+            }
+
+            if (resume)
+            {
+                if (runner.State == ActRunnerState.Paused)
+                {
+                    runner.Resume();
+                }
+            }
+            else if (runner.State == ActRunnerState.Playing)
+            {
+                runner.Pause();
+            }
+
+            AdoptRunnerProblems();
+            RaiseChanged();
+        }
 
         private void SubscribeRunner(ActRunner runner)
         {
@@ -1651,9 +2250,8 @@ namespace PowerCellStudio.Editor.Act
             runner.EventRaised += HandleRunnerEventRaised;
         }
 
-        private void UnsubscribeRunner()
+        private void UnsubscribeRunner(ActRunner runner)
         {
-            var runner = _runner;
             if (runner == null)
             {
                 return;
@@ -1666,314 +2264,78 @@ namespace PowerCellStudio.Editor.Act
             runner.EventRaised -= HandleRunnerEventRaised;
         }
 
-        /// <summary>释放 Runner 会话但保留克隆/Runner 组件（供擦洗前取消 Preparing 用；之后会用同一 Runner 重新 Play）。</summary>
-        private void StopRunnerSessionOnly()
-        {
-            var runner = _runner;
-            _liveSession = false;
-            _pendingApplyTime = null;
-            _pendingScrubFrom = null;
-            if (runner == null)
-            {
-                return;
-            }
-
-            if (runner.State != ActRunnerState.Idle)
-            {
-                runner.Stop();
-            }
-
-            _state = ActPreviewState.Idle;
-        }
-
-        private bool StartSessionInternal()
-        {
-            if (_asset == null || _clone == null || _runner == null)
-            {
-                return false;
-            }
-
-            if (HasBlockingError(_problems))
-            {
-                _state = ActPreviewState.Error;
-                return false;
-            }
-
-            var runner = _runner;
-            runner.AutoUpdate = false;
-            runner.EditModePreviewGate = true;
-            runner.Loop = _loop;
-            runner.Speed = _speed;
-            if (_injectedLoader != null)
-            {
-                runner.SetAssetLoader(_injectedLoader);
-            }
-            else
-            {
-                runner.SetLoaderFactory(ActPreviewRuntimeHost.SpawnDefaultLoader, ActPreviewRuntimeHost.ReleaseDefaultLoader);
-            }
-
-            _insidePlayCall = true;
-            bool played;
-            try
-            {
-                played = runner.Play(_asset);
-            }
-            finally
-            {
-                _insidePlayCall = false;
-            }
-
-            // 采纳 Runner 本次 Play 的完整问题列表：含结构校验、节点局部校验 Error（将跳过该节点）、Warning。
-            AdoptRunnerProblems();
-            _liveSession = runner.State == ActRunnerState.Playing || runner.State == ActRunnerState.Preparing;
-
-            if (!played || runner.State == ActRunnerState.Error)
-            {
-                AdoptRunnerProblems();
-                _state = ActPreviewState.Error;
-                _errorReason = string.IsNullOrEmpty(runner.LastError) ? "预览编译/准备失败。" : runner.LastError;
-                _liveSession = false;
-                _time = 0f;
-                _pendingApplyTime = null;
-                _pendingScrubFrom = null;
-                RaiseChanged();
-                return false;
-            }
-
-            if (runner.State == ActRunnerState.Preparing)
-            {
-                _state = ActPreviewState.Preparing;
-                _time = 0f;
-                RaiseChanged();
-                return true;
-            }
-
-            if (runner.State == ActRunnerState.Idle)
-            {
-                // 空 Act：Play 内已同步播完并回到 Idle。
-                _state = ActPreviewState.Idle;
-                _time = runner.CurrentTime;
-                _liveSession = false;
-                _needsCloneRestore = true;
-                _evaluationStarted = true;
-                _pendingApplyTime = null;
-                _pendingScrubFrom = null;
-                _pendingResume = false;
-                RaiseChanged();
-                return true;
-            }
-
-            // 同步就绪 → Playing（Started 回调通常已在 Play 内触发）；pending 在下方应用（Seek + 暂停/继续）。
-            _state = MapRunnerState(runner.State);
-            _time = runner.CurrentTime;
-            if ((_pendingApplyTime.HasValue || _pendingScrubFrom.HasValue) && _state == ActPreviewState.Playing)
-            {
-                ApplyPendingAfterStart();
-                return true;
-            }
-
-            RaiseChanged();
-            return true;
-        }
-
-        private void ApplyPendingAfterStart()
-        {
-            var runner = _runner;
-            if (runner == null || _state == ActPreviewState.Error)
-            {
-                _pendingApplyTime = null;
-                _pendingScrubFrom = null;
-                return;
-            }
-
-            var target = _pendingApplyTime;
-            _pendingApplyTime = null;
-            var from = _pendingScrubFrom;
-            _pendingScrubFrom = null;
-            var resume = _pendingResume;
-            _pendingResume = false;
-
-            if (runner.State == ActRunnerState.Error)
-            {
-                AdoptRuntimeFailure();
-                return;
-            }
-
-            if (runner.State == ActRunnerState.Playing || runner.State == ActRunnerState.Paused)
-            {
-                if (target.HasValue)
-                {
-                    if (runner.State == ActRunnerState.Playing && (resume || target.Value > 0f || from.HasValue))
-                    {
-                        // 先保持播放态 Seek（Runner.Seek 允许 Playing 中静默重建并继续播放）。
-                        if (!runner.Seek(target.Value, false))
-                        {
-                            AdoptRuntimeFailure();
-                            return;
-                        }
-
-                        _time = runner.CurrentTime;
-                        _evaluationStarted = true;
-                    }
-                    else if (target.Value > 0f || from.HasValue)
-                    {
-                        if (!runner.Seek(target.Value, false))
-                        {
-                            AdoptRuntimeFailure();
-                            return;
-                        }
-
-                        _time = runner.CurrentTime;
-                        _evaluationStarted = true;
-                    }
-                    else
-                    {
-                        _time = 0f;
-                    }
-                }
-
-                if (!resume)
-                {
-                    if (runner.State == ActRunnerState.Playing)
-                    {
-                        runner.Pause();
-                    }
-
-                    _state = ActPreviewState.Paused;
-                }
-                else
-                {
-                    _state = runner.State == ActRunnerState.Paused ? ActPreviewState.Paused : ActPreviewState.Playing;
-                    if (_state == ActPreviewState.Paused)
-                    {
-                        runner.Resume();
-                        if (runner.State == ActRunnerState.Playing)
-                        {
-                            _state = ActPreviewState.Playing;
-                        }
-                    }
-                }
-
-                if (from.HasValue)
-                {
-                    LogScrubCrossings(from.Value, _time, true, false);
-                }
-            }
-            else if (runner.State == ActRunnerState.Idle)
-            {
-                _state = ActPreviewState.Idle;
-                _time = runner.CurrentTime;
-                _liveSession = false;
-                _needsCloneRestore = true;
-            }
-
-            _renderDirty = true;
-            RaiseChanged();
-        }
-
-        private void StopSessionInternal(bool rebuildClone, bool clearLog)
-        {
-            StopRunnerSessionOnly();
-            var runner = _runner;
-            if (runner != null && runner.State != ActRunnerState.Idle)
-            {
-                runner.Stop();
-            }
-
-            _pendingResume = false;
-            _needsCloneRestore = false;
-            if (clearLog)
-            {
-                ClearEventLogInternal();
-            }
-
-            if (rebuildClone && _source != null && EnsurePreviewScene())
-            {
-                RebuildCloneInternal();
-            }
-        }
-
         private void HandleRunnerStarted(ActRunner runner)
         {
-            if (!ReferenceEquals(runner, _runner) || _disposed)
+            if (_disposed || _ignoreRunnerCallbacks || !ReferenceEquals(runner, _runner))
             {
                 return;
             }
 
             AdoptRunnerProblems();
-            _liveSession = true;
-            if (_state == ActPreviewState.Preparing)
+            if (_hasPendingApply && runner.State == ActRunnerState.Playing)
             {
-                _state = ActPreviewState.Playing;
-            }
-
-            if (!_insidePlayCall && (_pendingApplyTime.HasValue || _pendingScrubFrom.HasValue))
-            {
-                ApplyPendingAfterStart();
+                ApplyPendingApply();
                 return;
             }
 
             _time = runner.CurrentTime;
-            if (!_insidePlayCall)
-            {
-                RaiseChanged();
-            }
+            RaiseChanged();
         }
 
         private void HandleRunnerCompleted(ActRunner runner)
         {
-            if (!ReferenceEquals(runner, _runner) || _disposed)
+            if (_disposed || _ignoreRunnerCallbacks || !ReferenceEquals(runner, _runner))
             {
                 return;
             }
 
+            AdoptRunnerProblems();
             _time = runner.CurrentTime;
-            _state = ActPreviewState.Idle;
-            _liveSession = false;
-            _needsCloneRestore = true;
-            _errorReason = null;
-            _renderDirty = true;
+            _rounds.NotifyPlaybackCompleted(_roundSerialAtStart);
             RaiseChanged();
         }
 
         private void HandleRunnerStateChanged(ActRunner runner)
         {
-            if (!ReferenceEquals(runner, _runner) || _disposed)
+            if (_disposed || _ignoreRunnerCallbacks || !ReferenceEquals(runner, _runner))
             {
                 return;
             }
 
-            // 只在会话仍存活时同步 Runner 问题；Idle（Stop/播完）时 Runner 会清空问题，不能覆盖掉控制器已校验出的
-            // 结构错误列表（例如编辑出非法时长后 Stop → StateChanged(Idle)）。
-            if (runner.State != ActRunnerState.Idle)
-            {
-                AdoptRunnerProblems();
-            }
-
             switch (runner.State)
             {
+                case ActRunnerState.Preparing:
+                    AdoptRunnerProblems();
+                    _time = 0f;
+                    RaiseChanged();
+                    break;
+                case ActRunnerState.Playing:
+                    AdoptRunnerProblems();
+                    if (_hasPendingApply)
+                    {
+                        ApplyPendingApply();
+                        return;
+                    }
+
+                    _time = runner.CurrentTime;
+                    RaiseChanged();
+                    break;
                 case ActRunnerState.Paused:
-                    _state = ActPreviewState.Paused;
+                    _time = runner.CurrentTime;
+                    RaiseChanged();
                     break;
                 case ActRunnerState.Error:
                     AdoptRuntimeFailure();
-                    return;
-                case ActRunnerState.Playing:
-                    if (_state == ActPreviewState.Paused || _state == ActPreviewState.Preparing)
-                    {
-                        _state = ActPreviewState.Playing;
-                    }
-
+                    break;
+                default:
+                    // Idle：自然播完由 Completed 处理；Stop/清理的同步 StateChanged 不应改轮次状态。
                     break;
             }
-
-            RaiseChanged();
         }
 
         private void HandleRunnerFailed(ActRunner runner)
         {
-            if (!ReferenceEquals(runner, _runner) || _disposed)
+            if (_disposed || _ignoreRunnerCallbacks || !ReferenceEquals(runner, _runner))
             {
                 return;
             }
@@ -1983,7 +2345,7 @@ namespace PowerCellStudio.Editor.Act
 
         private void HandleRunnerEventRaised(ActEventContext context)
         {
-            if (_disposed)
+            if (_disposed || _ignoreRunnerCallbacks)
             {
                 return;
             }
@@ -2004,13 +2366,14 @@ namespace PowerCellStudio.Editor.Act
             var message = runner != null && !string.IsNullOrEmpty(runner.LastError) ? runner.LastError : "预览运行失败。";
             AdoptRunnerProblems();
             _errorReason = message;
-            _state = ActPreviewState.Error;
-            _liveSession = false;
-            _pendingApplyTime = null;
-            _pendingScrubFrom = null;
-            _pendingResume = false;
+            _lastActionMessage = message;
             _time = runner != null ? runner.CurrentTime : _time;
-            _renderDirty = true;
+            _hasPendingApply = false;
+            if (_rounds.IsRoundOpen)
+            {
+                _rounds.NotifyPlaybackFailed(_roundSerialAtStart);
+            }
+
             RaiseChanged();
         }
 
@@ -2043,18 +2406,6 @@ namespace PowerCellStudio.Editor.Act
             _logVersion++;
         }
 
-        /// <summary>清空可见事件日志（UI「清空日志」按钮）。</summary>
-        public void ClearEventLog()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            ClearEventLogInternal();
-            RaiseChanged();
-        }
-
         private void AppendEvent(ActPreviewEventEntry entry)
         {
             if (_events.Count >= MaxEventLogEntries)
@@ -2066,8 +2417,6 @@ namespace PowerCellStudio.Editor.Act
             _logVersion++;
             RaiseChanged();
         }
-
-        private static readonly List<EventBoundary> BoundaryBuffer = new List<EventBoundary>();
 
         private struct EventBoundary
         {
@@ -2253,737 +2602,6 @@ namespace PowerCellStudio.Editor.Act
             return false;
         }
 
-        // ------------------------------------------------------------------ 渲染
-
-        /// <summary>创建/调整预览渲染纹理尺寸（由预览视图的 GeometryChanged 调用）；返回当前纹理。</summary>
-        public RenderTexture EnsureRenderTexture(int width, int height)
-        {
-            if (_disposed)
-            {
-                return null;
-            }
-
-            var texture = ActPreviewScene.EnsureRenderTexture(_renderTexture, width, height, ref _rtWidth, ref _rtHeight);
-            if (!ReferenceEquals(texture, _renderTexture))
-            {
-                _renderTexture = texture;
-                _renderDirty = true;
-                TextureChanged?.Invoke();
-            }
-
-            return _renderTexture;
-        }
-
-        /// <summary>按需把预览相机渲染进 <see cref="Texture"/>：脏（克隆/定位/状态变化）或播放中时渲染；返回是否渲染。</summary>
-        public bool RenderIfNeeded()
-        {
-            if (_disposed || _renderTexture == null)
-            {
-                return false;
-            }
-
-            var playing = _playDomain
-                ? _playHost != null && _playHost.RunnerState == ActRunnerState.Playing
-                : _state == ActPreviewState.Playing;
-            if (!_renderDirty && !playing)
-            {
-                return false;
-            }
-
-            Camera camera = null;
-            if (_playDomain)
-            {
-                if (_playHost != null)
-                {
-                    camera = _playHost.RenderCamera;
-                    if (camera != null)
-                    {
-                        camera.cullingMask = 1 << ActPreviewScene.RenderLayer;
-                    }
-                }
-            }
-            else
-            {
-                camera = _camera;
-            }
-
-            if (camera == null)
-            {
-                return false;
-            }
-
-            // 画面跟随克隆：Transform/动画节点会让克隆移动，若相机只在建立/刷新克隆时框一次，播放到后段克隆会离开视野。
-            // 每次真正渲染前按克隆当前包围盒重新取景（相机只属于预览场景/临时运行时场景，不写任何持久设置）。
-            try
-            {
-                if (_playDomain)
-                {
-                    if (_playHost != null)
-                    {
-                        _playHost.FrameCamera();
-                        camera = _playHost.RenderCamera;
-                    }
-                }
-                else if (_previewScene.IsValid())
-                {
-                    FrameCamera();
-                    camera = _camera;
-                }
-            }
-            catch (Exception)
-            {
-                // 取景失败不应阻断渲染：沿用上一次取景。
-            }
-
-            if (camera == null)
-            {
-                return false;
-            }
-
-            var rendered = ActPreviewScene.RenderCamera(camera, _renderTexture);
-            if (rendered)
-            {
-                _renderDirty = false;
-            }
-
-            return rendered;
-        }
-
-        private void FrameCamera()
-        {
-            if (_camera == null)
-            {
-                _camera = FindPreviewCamera(_previewScene);
-            }
-
-            if (_camera != null && _previewScene.IsValid())
-            {
-                ActPreviewScene.ConfigureCamera(_camera, _previewScene, ActPreviewScene.RenderLayer);
-                ActPreviewScene.FrameClone(_camera, _clone, Vector3.zero);
-            }
-
-            _renderDirty = true;
-        }
-
-        /// <summary>把当前克隆放到预览渲染层（克隆子树全部同层，避免混入工作场景对象）。</summary>
-        public static int PreviewRenderLayer => ActPreviewScene.RenderLayer;
-
-        // ------------------------------------------------------------------ Play 模式预览：交接 / Play 域
-
-        /// <summary>
-        /// 是否可以进入「Play 模式预览」：需已打开 Act、已选目标且无 Error；正在编译/已处于 Play/切换中时拒绝并给出原因。
-        /// </summary>
-        public bool CanEnterPlayModePreview(out string reason)
-        {
-            if (_disposed)
-            {
-                reason = "预览已关闭。";
-                return false;
-            }
-
-            if (EditorApplication.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode)
-            {
-                reason = "已处于 Play 模式。";
-                return false;
-            }
-
-            EnsureAssetCurrent();
-            var gate = GateReason;
-            if (gate != null)
-            {
-                reason = gate;
-                return false;
-            }
-
-            if (_clone == null || _asset == null || _source == null)
-            {
-                reason = "请先打开 Act 并选择预览目标。";
-                return false;
-            }
-
-            if (EditorApplication.isCompiling)
-            {
-                reason = "正在编译脚本，请稍候再进入 Play 模式预览。";
-                return false;
-            }
-
-            reason = null;
-            return true;
-        }
-
-        /// <summary>捕获 Play 模式交接（只读快照）并写入 SessionState 供 Play 域恢复；不进入 Play。</summary>
-        public ActPreviewHandoff CapturePlayModeHandoff(int ownerId = 0, bool playRequested = true)
-        {
-            var handoff = ActPreviewHandoff.Capture(_asset, _source, _sourceKind, _loop, _speed);
-            handoff.SaveAsPending(ownerId, playRequested);
-            return handoff;
-        }
-
-        /// <summary>
-        /// 进入 Play 模式前的 EditMode 挂起（在 ExitingEditMode 的 OnDisable 调用）：若无主动 Play 预览请求则捕获当前状态作为交接，
-        /// 停会话、销毁克隆、关闭预览场景与 RT（保留 <see cref="Asset"/>/<see cref="Source"/> 引用供恢复兜底），供退出 Play 后重建。
-        /// </summary>
-        public void SuspendForPlay(int ownerId = 0)
-        {
-            if (_disposed || _playDomain)
-            {
-                return;
-            }
-
-            if (!ActPreviewHandoff.HasPending(ownerId))
-            {
-                var handoff = ActPreviewHandoff.Capture(_asset, _source, _sourceKind, _loop, _speed);
-                handoff.SaveAsPending(ownerId, false);
-            }
-
-            StopSessionInternal(false, false);
-            DestroyClone();
-            _pendingApplyTime = null;
-            _pendingScrubFrom = null;
-            _pendingResume = false;
-            _evaluationStarted = false;
-            _needsCloneRestore = false;
-            ClosePreviewSceneInternal();
-            DestroyRenderTextureInternal();
-            _suspendedForPlay = true;
-            _renderDirty = true;
-        }
-
-        /// <summary>Play 域控制器初始化（窗口在 Play 域 OnEnable 调用）：等待 Application.isPlaying 后启动隔离宿主。</summary>
-        public void BeginPlayDomain()
-        {
-            _playDomain = true;
-            _disposed = false;
-            _suspendedForPlay = false;
-            _playPreviewRequested = ActPreviewHandoff.WasPlayRequested(_playOwnerId);
-            _playHost = null;
-            _playHostFailed = false;
-            _playError = null;
-            _playCompleted = false;
-            _playExitRequested = false;
-            _pendingPlayScrub = null;
-            _state = ActPreviewState.Idle;
-            _problems.Clear();
-            _events.Clear();
-            _logVersion++;
-        }
-
-        /// <summary>
-        /// Play 域：在 Application.isPlaying 后从交接快照解析源/Act，在临时运行时场景启动隔离克隆与真实 ActRunner（<see cref="ActPreviewRuntimeHost"/>），
-        /// 并接入窗口的预览渲染。失败时记录 <see cref="PlayError"/>（不抛异常）。
-        /// </summary>
-        public bool StartPlayHostFromHandoff(int ownerId = 0)
-        {
-            if (_disposed || !_playDomain || _playHost != null)
-            {
-                return false;
-            }
-
-            var handoff = ActPreviewHandoff.Load(ownerId);
-            if (handoff == null)
-            {
-                _playHostFailed = true;
-                _playError = "没有待恢复的 Play 模式预览交接数据。";
-                RaiseChanged();
-                return false;
-            }
-
-            var asset = handoff.ResolveAsset(out var transient);
-            if (asset == null)
-            {
-                _playHostFailed = true;
-                _playError = "无法恢复 Act 快照。";
-                RaiseChanged();
-                return false;
-            }
-
-            var source = handoff.ResolveSource();
-            if (source == null)
-            {
-                _playHostFailed = true;
-                _playError = "找不到预览源（原工作场景对象或 Prefab 资产）。";
-                RaiseChanged();
-                return false;
-            }
-
-            ActPreviewRuntimeHost host;
-            try
-            {
-                host = ActPreviewRuntimeHost.Start(source, asset, null, null, null, null, null, handoff.Loop, handoff.Speed);
-            }
-            catch (Exception exception)
-            {
-                if (transient)
-                {
-                    UnityEngine.Object.DestroyImmediate(asset);
-                }
-
-                _playHostFailed = true;
-                _playError = "启动隔离 Play 预览失败：" + exception.Message;
-                RaiseChanged();
-                return false;
-            }
-
-            _playHost = host;
-            _playTransientAsset = transient ? asset : null;
-            _asset = asset;
-            _source = source;
-            _sourceKind = handoff.SourceKind;
-            _loop = handoff.Loop;
-            _speed = handoff.Speed;
-            _playCompleted = false;
-            _playExitRequested = false;
-            _problems.Clear();
-            _pendingPlayScrub = null;
-
-            var runner = host.Runner;
-            if (runner != null)
-            {
-                runner.StateChanged += HandlePlayRunnerStateChanged;
-                runner.EventRaised += HandlePlayRunnerEventRaised;
-                runner.Completed += HandlePlayRunnerCompleted;
-                for (var i = 0; i < runner.Problems.Count; i++)
-                {
-                    _problems.Add(runner.Problems[i]);
-                }
-            }
-
-            host.ApplyRenderLayer(ActPreviewScene.RenderLayer);
-            EnsureRenderTexture(320, 200);
-            host.FrameCamera();
-            ActPreviewHandoff.MarkLaunched(ownerId, true);
-
-            if (!host.Succeeded)
-            {
-                _state = ActPreviewState.Error;
-                _errorReason = runner != null && !string.IsNullOrEmpty(runner.LastError) ? runner.LastError : "Play 模式预览启动失败。";
-                _playHostFailed = false; // 宿主已建立并显示失败态；仍可退出 Play。
-            }
-            else
-            {
-                _state = MapRunnerState(host.RunnerState);
-            }
-
-            _renderDirty = true;
-            RaiseChanged();
-            return host.Succeeded;
-        }
-
-        private static ActPreviewState MapRunnerState(ActRunnerState state)
-        {
-            switch (state)
-            {
-                case ActRunnerState.Preparing:
-                    return ActPreviewState.Preparing;
-                case ActRunnerState.Playing:
-                    return ActPreviewState.Playing;
-                case ActRunnerState.Paused:
-                    return ActPreviewState.Paused;
-                case ActRunnerState.Error:
-                    return ActPreviewState.Error;
-                default:
-                    return ActPreviewState.Idle;
-            }
-        }
-
-        private void HandlePlayRunnerStateChanged(ActRunner runner)
-        {
-            if (_disposed || _playHost == null || !ReferenceEquals(runner, _playHost.Runner))
-            {
-                return;
-            }
-
-            switch (runner.State)
-            {
-                case ActRunnerState.Playing:
-                    _state = ActPreviewState.Playing;
-                    if (_pendingPlayScrub.HasValue)
-                    {
-                        // 准备期间拖动播放头：真实 Runner 刚进入 Playing，立刻暂停并静默 Seek 到目标时间。
-                        var target = _pendingPlayScrub.Value;
-                        _pendingPlayScrub = null;
-                        runner.Pause();
-                        if (runner.State == ActRunnerState.Paused && runner.Seek(target, false))
-                        {
-                            _playTime = runner.CurrentTime;
-                            _state = ActPreviewState.Paused;
-                            _lastActionMessage = null;
-                            _renderDirty = true;
-                        }
-                    }
-
-                    break;
-                case ActRunnerState.Paused:
-                    _state = ActPreviewState.Paused;
-                    break;
-                case ActRunnerState.Preparing:
-                    _state = ActPreviewState.Preparing;
-                    break;
-                case ActRunnerState.Error:
-                    _state = ActPreviewState.Error;
-                    _errorReason = string.IsNullOrEmpty(runner.LastError) ? "Play 模式预览运行失败。" : runner.LastError;
-                    _problems.Clear();
-                    for (var i = 0; i < runner.Problems.Count; i++)
-                    {
-                        _problems.Add(runner.Problems[i]);
-                    }
-
-                    break;
-                case ActRunnerState.Idle:
-                    if (_state != ActPreviewState.Playing)
-                    {
-                        _state = ActPreviewState.Idle;
-                    }
-
-                    break;
-            }
-
-            RaiseChanged();
-        }
-
-        private void HandlePlayRunnerEventRaised(ActEventContext context)
-        {
-            if (_disposed || _playHost == null || !ReferenceEquals(context.Runner, _playHost.Runner))
-            {
-                return;
-            }
-
-            AppendEvent(new ActPreviewEventEntry(context.Time, context.Key, context.Phase, context.NodeId, false, false, context.Round));
-        }
-
-        private void HandlePlayRunnerCompleted(ActRunner runner)
-        {
-            if (_disposed || _playHost == null || !ReferenceEquals(runner, _playHost.Runner))
-            {
-                return;
-            }
-
-            _playCompleted = true;
-            _state = ActPreviewState.Idle;
-            RaiseChanged();
-        }
-
-        private void EditorUpdatePlayDomain(float realDeltaSeconds)
-        {
-            if (_playHost == null && !_playHostFailed)
-            {
-                // 只有由「Play 模式预览」按钮主动发起的进入才启动隔离宿主；普通 Unity Play 只挂起预览，退出后恢复。
-                if (_playPreviewRequested && Application.isPlaying && !EditorApplication.isCompiling)
-                {
-                    StartPlayHostFromHandoff(_playOwnerId);
-                }
-
-                return;
-            }
-
-            if (_playHost == null)
-            {
-                return;
-            }
-
-            var runner = _playHost.Runner;
-            var time = _playHost.CurrentTime;
-            var changed = Mathf.Abs(time - _playTime) > 1e-5f;
-            _playTime = time;
-            if (runner != null)
-            {
-                if (runner.Problems.Count != _problems.Count)
-                {
-                    _problems.Clear();
-                    for (var i = 0; i < runner.Problems.Count; i++)
-                    {
-                        _problems.Add(runner.Problems[i]);
-                    }
-
-                    changed = true;
-                }
-
-                var mapped = MapRunnerState(runner.State);
-                if (runner.State == ActRunnerState.Idle && _playCompleted)
-                {
-                    mapped = ActPreviewState.Idle;
-                }
-
-                if (mapped != _state)
-                {
-                    _state = mapped;
-                    changed = true;
-                }
-            }
-
-            _renderDirty = true;
-            if (changed)
-            {
-                RaiseChanged();
-            }
-
-            if (_playAutoExit && _playCompleted && !_playExitRequested)
-            {
-                _playExitRequested = true;
-                ExitPlayMode();
-            }
-        }
-
-        private float _playTime;
-        private int _playOwnerId;
-        private float? _pendingPlayScrub;
-
-        /// <summary>Play 域启动时使用的窗口归属 id（必须在 <see cref="StartPlayHostFromHandoff"/> 前由窗口设置）。</summary>
-        public int PlayOwnerId
-        {
-            get => _playOwnerId;
-            set => _playOwnerId = value;
-        }
-
-        /// <summary>请求退出 Play 模式（Play 模式预览的「退出」/自动结束）。</summary>
-        public void ExitPlayMode()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (Application.isPlaying)
-            {
-                EditorApplication.isPlaying = false;
-            }
-        }
-
-        /// <summary>Play 域挂起时（ExitingPlayMode 回调）先停止宿主 Runner 与事件订阅；对象销毁/场景卸载由 Unity 退出 Play 完成。</summary>
-        public void StopPlayHostForExit()
-        {
-            if (_playHost == null)
-            {
-                return;
-            }
-
-            var runner = _playHost.Runner;
-            if (runner != null)
-            {
-                runner.StateChanged -= HandlePlayRunnerStateChanged;
-                runner.EventRaised -= HandlePlayRunnerEventRaised;
-                runner.Completed -= HandlePlayRunnerCompleted;
-            }
-
-            try
-            {
-                _playHost.Dispose();
-            }
-            catch (Exception exception)
-            {
-                Debug.LogException(exception);
-            }
-
-            _playHost = null;
-            _state = ActPreviewState.Idle;
-            _pendingPlayScrub = null;
-            DestroyRenderTextureInternal();
-        }
-
-        /// <summary>
-        /// 退出 Play 回到 EditMode 后由窗口调用（在恢复的 EditMode 域里）：重建隔离预览场景、按交接（或保留的 EditMode 引用）恢复源/Act、
-        /// 重置循环/速度并回到时间 0 的干净初始态。销毁 Play 域留下的同名 RT。
-        /// </summary>
-        public void RestoreAfterPlay(int ownerId = 0)
-        {
-            _disposed = false;
-            _playDomain = false;
-            _suspendedForPlay = false;
-            _playPreviewRequested = false;
-            _playHost = null;
-            _playHostFailed = false;
-            _playError = null;
-            _playCompleted = false;
-            _playExitRequested = false;
-            _playTransientAsset = null;
-            _pendingPlayScrub = null;
-
-            ActPreviewScene.DestroyStrayRenderTextures(null);
-            _renderTexture = null;
-            _rtWidth = 0;
-            _rtHeight = 0;
-            _renderDirty = true;
-
-            var handoff = ActPreviewHandoff.Load(ownerId);
-            if (handoff != null)
-            {
-                // 优先沿用恢复域中已有的 Act / 源引用（它们就是进入 Play 前的 EditMode 对象，含未保存编辑）；
-                // 仅在引用缺失/失效时用交接快照解析（路径加载或 JSON 内存副本）。
-                if (_asset == null)
-                {
-                    var resolved = handoff.ResolveAsset(out var transient);
-                    if (resolved != null)
-                    {
-                        _asset = resolved;
-                        _transientAsset = transient;
-                    }
-                }
-
-                if (_source == null)
-                {
-                    _source = handoff.ResolveSource();
-                    _sourceKind = handoff.SourceKind;
-                }
-                else if (_sourceKind == ActPreviewSourceKind.None)
-                {
-                    _sourceKind = handoff.SourceKind;
-                }
-
-                _loop = handoff.Loop;
-                _speed = Mathf.Clamp(handoff.Speed <= 0f ? 1f : handoff.Speed, MinSpeed, MaxSpeed);
-            }
-
-            DestroyClone();
-            _time = 0f;
-            _evaluationStarted = false;
-            _needsCloneRestore = false;
-            _pendingApplyTime = null;
-            _pendingScrubFrom = null;
-            _pendingResume = false;
-            _errorReason = null;
-            _lastActionMessage = null;
-            _liveSession = false;
-            ClearEventLogInternal();
-
-            if (EnsurePreviewScene())
-            {
-                if (_source != null)
-                {
-                    // 校验仍有效时才克隆；即使无效也清空引用后由引导提示。
-                    if (!TryValidateSource(_source, out var kind, out _))
-                    {
-                        _source = null;
-                        _sourceKind = ActPreviewSourceKind.None;
-                    }
-                    else
-                    {
-                        _sourceKind = kind;
-                        CreateCloneFromSource();
-                    }
-                }
-
-                FrameCamera();
-            }
-
-            EnsureRenderTexture(320, 200);
-            _lastAssetSignature = _asset == null ? null : Sign(_asset);
-            ValidateCurrent();
-            _state = HasBlockingError(_problems) ? ActPreviewState.Error : ActPreviewState.Idle;
-            ActPreviewHandoff.ClearAll(ownerId);
-            _renderDirty = true;
-            RaiseChanged();
-        }
-
-        /// <summary>Play 域窗口关闭时的清理：释放宿主、RT、临时 Act，并清除本窗口交接标志。</summary>
-        private void DisposePlayDomain(int ownerId)
-        {
-            StopPlayHostForExit();
-            if (_playTransientAsset != null)
-            {
-                UnityEngine.Object.DestroyImmediate(_playTransientAsset);
-                _playTransientAsset = null;
-            }
-
-            DestroyRenderTextureInternal();
-            // 注意：不在这里清除交接快照。退出 Play 触发的域重载会先销毁 Play 域窗口（OnDisable/Dispose），而 EditMode 恢复
-            // 依赖该快照重建预览；由窗口在真正关闭（Play 中关窗）或恢复完成后显式清交接。
-            _disposed = true;
-            _playHostFailed = false;
-        }
-
-        /// <summary>窗口退出 Play 回到 EditMode 后，提醒未启动的 Play 域（其他窗口）清理自己的交接标志。</summary>
-        public void ClearPendingHandoff(int ownerId)
-        {
-            ActPreviewHandoff.ClearAll(ownerId);
-        }
-
-        // ------------------------------------------------------------------ 清理
-
-        private void ClosePreviewSceneInternal()
-        {
-            var scene = _previewScene;
-            CancelPendingHandles();
-            _previewScene = default(Scene);
-            _previewSceneHandle = 0;
-            _root = null;
-            _camera = null;
-            _light = null;
-            if (scene.IsValid() && EditorSceneManager.IsPreviewScene(scene))
-            {
-                try
-                {
-                    EditorSceneManager.ClosePreviewScene(scene);
-                }
-                catch (Exception exception)
-                {
-                    Debug.LogWarning("[ActPreviewController] 关闭 Act 预览场景失败：" + exception.Message);
-                }
-            }
-        }
-
-        private void CancelPendingHandles()
-        {
-            // 句柄注销在 ClosePreviewSceneInternal 中通过 _previewSceneHandle 完成；这里不提前清零。
-            if (_previewSceneHandle != 0)
-            {
-                ActPreviewScene.UnregisterHandle(_previewSceneHandle);
-                _previewSceneHandle = 0;
-            }
-        }
-
-        private void DestroyRenderTextureInternal()
-        {
-            var texture = _renderTexture;
-            _renderTexture = null;
-            _rtWidth = 0;
-            _rtHeight = 0;
-            if (texture != null)
-            {
-                ActPreviewScene.DestroyRenderTexture(texture);
-            }
-        }
-
-        /// <summary>
-        /// 彻底释放：停会话/退订、销毁克隆、关闭预览场景、释放 RT 与临时资产；幂等。窗口关闭、编译重载、异常路径调用。
-        /// </summary>
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (_playDomain)
-            {
-                DisposePlayDomain(_playOwnerId);
-                return;
-            }
-
-            StopSessionInternal(false, false);
-            DestroyClone();
-            ClosePreviewSceneInternal();
-            DestroyRenderTextureInternal();
-            if (_transientAsset && _asset != null && !EditorUtility.IsPersistent(_asset))
-            {
-                UnityEngine.Object.DestroyImmediate(_asset);
-            }
-
-            _transientAsset = false;
-            _asset = null;
-            _source = null;
-            _sourceKind = ActPreviewSourceKind.None;
-            _problems.Clear();
-            _events.Clear();
-            _logVersion++;
-            _disposed = true;
-            _state = ActPreviewState.Idle;
-            _time = 0f;
-            _suspendedForPlay = false;
-            _pendingApplyTime = null;
-            _pendingScrubFrom = null;
-            _pendingResume = false;
-        }
-
         private void RaiseChanged()
         {
             var handler = Changed;
@@ -2992,35 +2610,15 @@ namespace PowerCellStudio.Editor.Act
                 handler();
             }
         }
-    }
 
-    /// <summary>
-    /// 编辑器域加载后的清理钩子：核对并关闭上一个域遗留的无主「Act Preview」预览场景（域重载/异常中断留下的孤儿），
-    /// 不碰其它工具/SceneView 的预览场景，也不碰当前域窗口认领的预览场景。
-    /// </summary>
-    [InitializeOnLoad]
-    internal static class ActPreviewBootstrap
-    {
-        static ActPreviewBootstrap()
+        private static string ActToken(ActAsset asset)
         {
-            EditorApplication.delayCall += Reconcile;
+            return asset == null ? null : asset.GetInstanceID().ToString(CultureInfo.InvariantCulture);
         }
 
-        private static void Reconcile()
+        private static string TargetToken(GameObject target)
         {
-            if (Application.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling)
-            {
-                return;
-            }
-
-            try
-            {
-                ActPreviewScene.ReconcileStaleHandles();
-            }
-            catch (Exception exception)
-            {
-                Debug.LogWarning("[ActPreviewBootstrap] 清理遗留预览场景失败：" + exception.Message);
-            }
+            return target == null ? null : target.GetInstanceID().ToString(CultureInfo.InvariantCulture);
         }
     }
 }

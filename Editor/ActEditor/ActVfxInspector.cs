@@ -175,7 +175,7 @@ namespace PowerCellStudio.Editor.Act
             _root.Add(_prefabInfo);
 
             AddSectionTitle(_root, "播放设置（SerializedProperty / Undo）");
-            _speedField = AddBoundField(_root, "speedMultiplier", "速度倍率（speedMultiplier，默认 1，须为正的有限数值）", "ActVfxSpeedField");
+            _speedField = AddBoundField(_root, "speedMultiplier", "速度倍率", "ActVfxSpeedField");
 
             AddSectionTitle(_root, "自然时长与有效粒子倍率");
             _rateInfo = new Label();

@@ -13,3 +13,4 @@ MonoBehaviour:
   m_Name: ActEditorSettings
   m_EditorClassIdentifier: UFlow.Editor::PowerCellStudio.Editor.Act.ActEditorSettings
   actRootDirectory: Assets/Res/Act
+  actPreviewScenePath: Assets/Res/Act/ActPreview.unity

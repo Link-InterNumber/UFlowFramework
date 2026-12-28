@@ -11,15 +11,18 @@ using UnityEngine.UIElements;
 namespace PowerCellStudio.Editor.Act
 {
     /// <summary>
-    /// Act 编辑器新窗口（UI Toolkit）。四区布局：左侧 Act 文件库 + 节点库，中间时间轴，
-    /// 右侧节点属性面板；顶部工具条显示当前 Act、脏标记/保存与校验摘要。
-    /// New UI Toolkit Act editor window: Act file library and node library on the left, timeline in
-    /// the center, node inspector on the right, and a toolbar with dirty/save/validation summary.
+    /// Act 编辑器新窗口（UI Toolkit）。四区布局：左侧「ACT 文件」「节点库」两个页签（同一时刻只显示一个功能栏），
+    /// 中间列为时间轴 + 底部默认折叠的预览事件日志，右栏只留节点属性面板；顶部工具条显示当前 Act、脏标记/保存与校验摘要。
+    /// New UI Toolkit Act editor window: tabbed Act file library / node library on the left, timeline in
+    /// the center with a collapsible event log below it, node inspector on the right, and a toolbar with dirty/save/validation summary.
     /// </summary>
     public sealed partial class ActEditorWindow : EditorWindow
     {
         private const float SidebarWidth = 320f;
         private const float InspectorWidth = 320f;
+        // 可见功能栏的最小可用内容高度：低于该高度时左栏内容区内部纵向滚动，而不是 flex 压扁标题/输入框/按钮。
+        // 内容高度取“视口高度 vs 该最小值”的较大者（见 FitSidebarContentToViewport）。
+        private const float SidebarMinimumContentHeight = 480f;
         private const string SessionAssetKey = "UFlow.ActEditor.CurrentAssetPath";
         private const string SessionSelectionKey = "UFlow.ActEditor.Selection";
         // session state keys let reopened/reloaded windows continue from the same Act and node.
@@ -91,37 +94,23 @@ namespace PowerCellStudio.Editor.Act
             Undo.undoRedoPerformed += OnUndoRedoPerformed;
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
-            if (Application.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode)
-            {
-                // Play 域（进入 Play 时域重载后的新窗口实例）：只等待/显示当前窗口的隔离 Play 预览。
-                if (_preview != null)
-                {
-                    _preview.Changed -= OnPreviewChanged;
-                    _preview.TextureChanged -= OnPreviewTextureChanged;
-                    _preview.Dispose();
-                    _preview = null;
-                }
+            RegisterDedicatedSceneEvents();
+            // 只使用直接预览控制器（EditMode/Play 域同一套轮次模型）；不建临时预览场景，也不启动临时 Play 宿主。
+            EnsurePreviewController();
+            AttachPreviewClock();
+            // Play 域重载后的新窗口按 Play 域接管（GID 解析保留同一目标，不自动播放）；回到 EditMode 的新窗口按 return handoff 恢复。
+            InitializePreviewAfterEnable();
 
-                _previewPlayRequested = ActPreviewHandoff.WasPlayRequested(GetInstanceID());
-                _previewSuspendedForPlay = false;
-                _previewRestorePending = false;
-                _preview = new ActPreviewController { PlayOwnerId = GetInstanceID() };
-                _preview.Changed += OnPreviewChanged;
-                _preview.TextureChanged += OnPreviewTextureChanged;
-                _preview.BeginPlayDomain();
-                AttachPreviewClock();
-            }
-            else
+            // 同一窗口实例被禁用再启用时 UI 仍存在：按新模型（会话恢复活动页签、局部状态初值）重新对齐页签。
+            if (_sidebarModel != null && _sidebarTabBar != null && _sidebarTabBar.panel != null)
             {
-                _previewSuspendedForPlay = false;
-                _previewRestorePending = ActPreviewHandoff.HasPending(GetInstanceID());
-                EnsurePreviewController();
-                AttachPreviewClock();
+                ApplySidebarTab(_sidebarModel.Snapshot, true);
             }
         }
 
         private void OnDisable()
         {
+            UnregisterDedicatedSceneEvents();
             CleanupPreviewOnDisable();
             EditorApplication.projectChanged -= OnProjectChanged;
             Undo.undoRedoPerformed -= OnUndoRedoPerformed;
@@ -136,6 +125,7 @@ namespace PowerCellStudio.Editor.Act
         private void OnDestroy()
         {
             OnPreviewDestroy();
+            ReleaseSidebarModel();
         }
 
         private void EnsureSession()
@@ -148,6 +138,7 @@ namespace PowerCellStudio.Editor.Act
             _session = new ActEditorSession(ActEditorSettings.Load());
             _session.CurrentAssetChanged += OnCurrentAssetChanged;
             _session.CatalogChanged += OnCatalogChanged;
+            EnsureSidebarModel();
         }
 
         private void ReleaseSession()
@@ -161,6 +152,7 @@ namespace PowerCellStudio.Editor.Act
             _session.CatalogChanged -= OnCatalogChanged;
             _session.Dispose();
             _session = null;
+            ReleaseSidebarModel();
         }
 
         private void CreateGUI()
@@ -169,19 +161,16 @@ namespace PowerCellStudio.Editor.Act
             RestoreWindowState();
             BuildUi();
             RefreshAll();
-            if (_previewRestorePending && _preview != null && !_preview.IsPlayDomain)
+            if (_sidebarModel != null)
             {
-                _previewRestorePending = false;
-                RestoreWindowAfterPlayPreview();
-                return;
+                ApplySidebarTab(_sidebarModel.Snapshot, true);
             }
 
-            if (_previewView != null && _preview != null && !_preview.IsPlayDomain)
-            {
-                _previewView.SetTexture(_preview.EnsureRenderTexture(320, 200));
-            }
-
+            _preview?.SyncDedicatedSceneState();
             RefreshPreviewControls();
+            RefreshPreviewLog();
+            RefreshDedicatedSceneBar();
+            InitializePreviewAfterEnable();
         }
 
         /// <summary>
@@ -336,6 +325,10 @@ namespace PowerCellStudio.Editor.Act
         {
             // Fallback path: also covers changes observed by the Project window without a direct import callback.
             ActCatalog.NotifyAssetDatabaseChanged();
+            if (_previewSceneStateLabel != null)
+            {
+                RefreshDedicatedSceneBar();
+            }
         }
 
         private void OnRootKeyDown(KeyDownEvent evt)
@@ -704,6 +697,7 @@ namespace PowerCellStudio.Editor.Act
             rootVisualElement.style.position = Position.Relative;
             rootVisualElement.RegisterCallback<GeometryChangedEvent>(OnRootGeometryChanged);
             FitRootToHost();
+            BindRootHost();
 
             rootVisualElement.Add(BuildToolbar());
             _validationDetails = BuildValidationDetails();
@@ -718,18 +712,45 @@ namespace PowerCellStudio.Editor.Act
             body.style.minHeight = 0f;
             rootVisualElement.Add(body);
 
+            // 左栏 = 顶部页签条（固定不滚动）+ 下方唯一的可见功能栏（ACT 文件 / 节点库二选一）。
+            // 两个功能栏不再上下叠放：隐藏栏 display:none 不占高度，可见栏占满页签下方剩余高度。
+            // 内容区套一层纵向 ScrollView：空间不足（最小窗口 / 校验详情展开）时在页签下方内部滚动，
+            // 而不是压扁标题、输入框和操作按钮；页签条始终留在顶部不被裁掉。
             var leftColumn = new VisualElement();
             leftColumn.name = "ActLeftColumn";
+            leftColumn.style.flexDirection = FlexDirection.Column;
             leftColumn.style.width = SidebarWidth;
             leftColumn.style.minWidth = 280f;
             leftColumn.style.flexShrink = 0f;
-            leftColumn.style.flexDirection = FlexDirection.Column;
             leftColumn.style.minHeight = 0f;
-            leftColumn.Add(BuildSidebar());
-            leftColumn.Add(BuildNodeLibrary());
+            leftColumn.Add(BuildSidebarTabBar());
+
+            var sidebarScroll = new ScrollView(ScrollViewMode.Vertical);
+            sidebarScroll.name = "ActSidebarScroll";
+            sidebarScroll.style.flexGrow = 1f;
+            sidebarScroll.style.flexShrink = 1f;
+            sidebarScroll.style.minHeight = 0f;
+            sidebarScroll.style.width = Length.Percent(100f);
+            sidebarScroll.horizontalScrollerVisibility = ScrollerVisibility.Hidden;
+            sidebarScroll.verticalScrollerVisibility = ScrollerVisibility.Auto;
+            ResetScrollViewChrome(sidebarScroll);
+            sidebarScroll.RegisterCallback<GeometryChangedEvent>(OnSidebarScrollGeometryChanged);
+
+            var sidebarContent = new VisualElement();
+            sidebarContent.name = "ActSidebarContent";
+            sidebarContent.style.flexDirection = FlexDirection.Column;
+            sidebarContent.style.flexGrow = 1f;
+            sidebarContent.style.flexShrink = 0f;
+            sidebarContent.style.minHeight = 0f;
+            sidebarContent.Add(BuildSidebar());
+            sidebarContent.Add(BuildNodeLibrary());
+            sidebarScroll.Add(sidebarContent);
+            leftColumn.Add(sidebarScroll);
+            _sidebarScroll = sidebarScroll;
+            _sidebarContent = sidebarContent;
             body.Add(leftColumn);
 
-            body.Add(BuildTimeline());
+            body.Add(BuildMiddleColumn());
             var rightColumn = new VisualElement();
             rightColumn.name = "ActRightColumn";
             rightColumn.style.width = InspectorWidth;
@@ -737,7 +758,6 @@ namespace PowerCellStudio.Editor.Act
             rightColumn.style.flexShrink = 0f;
             rightColumn.style.flexDirection = FlexDirection.Column;
             rightColumn.style.minHeight = 0f;
-            rightColumn.Add(BuildPreviewPanel());
             rightColumn.Add(BuildInspector());
             body.Add(rightColumn);
 
@@ -766,9 +786,30 @@ namespace PowerCellStudio.Editor.Act
         }
 
         /// <summary>
-        /// 把根容器高度固定为宿主面板的可用高度：UI Toolkit 的根容器默认为内容撑高，轨道很多时时间轴
-        /// ScrollView 会把窗口撑出可视区，导致纵向滚动与底部工具栏被裁掉。改为在几何变化时按父容器
-        /// 的高度减去顶部偏移（停靠标签栏）重设根高度，保证内容只在 ScrollView 内滚动。
+        /// 中间列：时间轴占满上部，底部是默认折叠的预览事件日志。日志折叠时只占标题行高度，
+        /// 其余高度全部留给时间轴；展开时在中间列内部让出固定高度并自行滚动，不挤压左右栏。
+        /// </summary>
+        private VisualElement BuildMiddleColumn()
+        {
+            var column = new VisualElement();
+            column.name = "ActMiddleColumn";
+            column.style.flexDirection = FlexDirection.Column;
+            column.style.flexGrow = 1f;
+            column.style.flexShrink = 1f;
+            column.style.minWidth = 260f;
+            column.style.minHeight = 0f;
+            column.RegisterCallback<GeometryChangedEvent>(OnMiddleColumnGeometryChanged);
+            column.Add(BuildTimeline());
+            column.Add(BuildPreviewLogPanel());
+            return column;
+        }
+
+        /// <summary>
+        /// 把根容器高度贴合宿主面板的可用高度：UI Toolkit 的根容器默认为内容撑高，轨道很多时时间轴
+        /// ScrollView 会把窗口撑出可视区，导致纵向滚动与底部工具栏被裁掉。因此按父容器高度减去顶部偏移
+        /// （停靠标签栏）重设根高度，保证内容只在 ScrollView 内滚动。
+        /// 纯纵向缩放窗口时根容器的矩形不变（高度是上面写死的），它自己的 GeometryChangedEvent 不会触发；
+        /// 所以必须监听宿主面板的几何变化，由 <see cref="OnRootHostGeometryChanged"/> 重新贴合。
         /// </summary>
         private void FitRootToHost()
         {
@@ -802,13 +843,81 @@ namespace PowerCellStudio.Editor.Act
             FitRootToHost();
         }
 
+        private void OnRootHostGeometryChanged(GeometryChangedEvent evt)
+        {
+            FitRootToHost();
+        }
+
+        private void OnSidebarScrollGeometryChanged(GeometryChangedEvent evt)
+        {
+            FitSidebarContentToViewport();
+        }
+
+        /// <summary>
+        /// 左栏内容区高度 = max(滚动视口高度, 最小可用内容高度)：空间充足时可见功能栏恰好铺满页签下方的
+        /// 全部高度（不出现多余滚动）；空间不足（最小窗口 / 校验详情展开）时保持可用最小高度，由
+        /// <see cref="ActEditorWindow"/> 左栏内部的 ScrollView 纵向滚动，不压缩标题、输入框和操作按钮。
+        /// </summary>
+        private void FitSidebarContentToViewport()
+        {
+            if (_sidebarScroll == null || _sidebarContent == null)
+            {
+                return;
+            }
+
+            var viewport = _sidebarScroll.contentViewport;
+            var viewportHeight = viewport != null ? viewport.layout.height : _sidebarScroll.layout.height;
+            if (!(viewportHeight > 0f))
+            {
+                return;
+            }
+
+            var targetHeight = Mathf.Max(viewportHeight, SidebarMinimumContentHeight);
+            if (_sidebarContent.style.height.keyword == StyleKeyword.Null ||
+                Mathf.Abs(_sidebarContent.style.height.value.value - targetHeight) > 0.5f)
+            {
+                _sidebarContent.style.height = targetHeight;
+            }
+        }
+
+        /// <summary>
+        /// 订阅根容器的宿主面板（rootVisualElement.parent）的 GeometryChangedEvent：窗口拖动缩放、停靠/浮动切换
+        /// 改变的都是宿主面板尺寸，根容器自身的高度固定后不会再变。重复调用先解绑旧宿主。
+        /// </summary>
+        private void BindRootHost()
+        {
+            var host = rootVisualElement == null ? null : rootVisualElement.parent;
+            if (ReferenceEquals(host, _rootHost))
+            {
+                return;
+            }
+
+            UnbindRootHost();
+            _rootHost = host;
+            if (_rootHost != null)
+            {
+                _rootHost.RegisterCallback<GeometryChangedEvent>(OnRootHostGeometryChanged);
+            }
+        }
+
+        private void UnbindRootHost()
+        {
+            if (_rootHost != null)
+            {
+                _rootHost.UnregisterCallback<GeometryChangedEvent>(OnRootHostGeometryChanged);
+                _rootHost = null;
+            }
+        }
+
         private void OnRootAttachedToPanel(AttachToPanelEvent evt)
         {
             HookPanelKeys(evt.destinationPanel);
+            BindRootHost();
         }
 
         private void OnRootDetachedFromPanel(DetachFromPanelEvent evt)
         {
+            UnbindRootHost();
             UnhookPanelKeys();
         }
 
@@ -888,14 +997,18 @@ namespace PowerCellStudio.Editor.Act
             _toolbarDirtyLabel.style.marginLeft = 8f;
             toolbar.Add(_toolbarDirtyLabel);
 
-            _saveButton = new Button(SaveCurrentAsset) { text = "保存", name = "ActSaveButton", tooltip = "保存当前 Act 资产（Ctrl+S 也可保存）" };
+            _saveButton = new Button(SaveCurrentAsset)
+            {
+                text = "保存", name = "ActSaveButton",
+                tooltip = "只保存当前 Act 资产（Ctrl+S 也可保存），不保存专用 ACT 场景；场景请使用 Unity 自己的保存场景入口（文件 > 保存场景）。"
+            };
             StyleSmallButton(_saveButton);
             _saveButton.style.marginLeft = 10f;
             toolbar.Add(_saveButton);
 
             _undoButton = new Button(() => { Undo.PerformUndo(); RefreshToolbar(); })
             {
-                text = "撤销", name = "ActUndoButton", tooltip = "撤销上一次资产修改（Ctrl+Z）"
+                text = "撤销", name = "ActUndoButton", tooltip = "撤销上一次 Unity 编辑（Ctrl+Z；手动场景/Inspector 编辑照常进入 Undo，预览自动写入不产生 Undo 条目）"
             };
             StyleSmallButton(_undoButton);
             toolbar.Add(_undoButton);
@@ -949,25 +1062,26 @@ namespace PowerCellStudio.Editor.Act
             var panel = new VisualElement();
             panel.name = "ActFilePanel";
             panel.style.flexGrow = 1f;
-            panel.style.minHeight = 0f;
             panel.style.flexShrink = 1f;
+            panel.style.minHeight = 0f;
             panel.style.flexDirection = FlexDirection.Column;
             panel.style.paddingLeft = 10f;
             panel.style.paddingRight = 10f;
             panel.style.paddingTop = 8f;
             panel.style.paddingBottom = 8f;
-            panel.style.marginBottom = 8f;
             panel.style.backgroundColor = PanelColor;
             panel.style.borderTopLeftRadius = 4f;
             panel.style.borderTopRightRadius = 4f;
             panel.style.borderBottomLeftRadius = 4f;
             panel.style.borderBottomRightRadius = 4f;
             AddBorder(panel, SeparatorColor);
+            _filePanel = panel;
 
             var heading = new VisualElement();
             heading.style.flexDirection = FlexDirection.Row;
             heading.style.alignItems = Align.Center;
             heading.style.marginBottom = 6f;
+            heading.style.flexShrink = 0f;
             var headingLabel = new Label("ACT 文件");
             headingLabel.style.fontSize = 11f;
             headingLabel.style.letterSpacing = 1f;
@@ -988,11 +1102,13 @@ namespace PowerCellStudio.Editor.Act
             rootCaption.style.fontSize = 10f;
             rootCaption.style.color = MutedColor;
             rootCaption.style.marginBottom = 3f;
+            rootCaption.style.flexShrink = 0f;
             panel.Add(rootCaption);
 
             var rootRow = new VisualElement();
             rootRow.style.flexDirection = FlexDirection.Row;
             rootRow.style.alignItems = Align.Center;
+            rootRow.style.flexShrink = 0f;
             panel.Add(rootRow);
 
             _rootField = new TextField();
@@ -1010,6 +1126,11 @@ namespace PowerCellStudio.Editor.Act
                     ApplyRootDirectory();
                     evt.StopPropagation();
                 }
+            });
+            _rootField.RegisterValueChangedCallback(evt =>
+            {
+                // 根目录输入草稿只留在当前窗口模型里，不提交设置；切页签/重绘时从模型回填。
+                _sidebarModel?.SetFileRootDirectoryDraft(evt.newValue);
             });
             rootRow.Add(_rootField);
 
@@ -1030,6 +1151,7 @@ namespace PowerCellStudio.Editor.Act
             _rootError.style.whiteSpace = WhiteSpace.Normal;
             _rootError.style.marginTop = 3f;
             _rootError.style.marginBottom = 3f;
+            _rootError.style.flexShrink = 0f;
             _rootError.style.display = DisplayStyle.None;
             panel.Add(_rootError);
 
@@ -1038,6 +1160,7 @@ namespace PowerCellStudio.Editor.Act
             searchCaptionRow.style.alignItems = Align.Center;
             searchCaptionRow.style.marginTop = 4f;
             searchCaptionRow.style.marginBottom = 3f;
+            searchCaptionRow.style.flexShrink = 0f;
             var searchCaption = new Label("搜索");
             searchCaption.style.fontSize = 10f;
             searchCaption.style.color = MutedColor;
@@ -1060,6 +1183,7 @@ namespace PowerCellStudio.Editor.Act
             _searchField.style.marginRight = 0f;
             _searchField.style.marginTop = 0f;
             _searchField.style.marginBottom = 4f;
+            _searchField.style.flexShrink = 0f;
             _searchField.RegisterValueChangedCallback(OnSearchValueChanged);
             panel.Add(_searchField);
 
@@ -1077,12 +1201,15 @@ namespace PowerCellStudio.Editor.Act
             _listScroll.style.paddingRight = 4f;
             _listScroll.style.paddingTop = 4f;
             _listScroll.style.paddingBottom = 4f;
+            _listScroll.RegisterCallback<GeometryChangedEvent>(OnFileListGeometryChanged);
+            _listScroll.contentContainer.RegisterCallback<GeometryChangedEvent>(OnFileListGeometryChanged);
             panel.Add(_listScroll);
 
             var actions = new VisualElement();
             actions.style.flexDirection = FlexDirection.Row;
             actions.style.flexWrap = Wrap.Wrap;
             actions.style.marginTop = 6f;
+            actions.style.flexShrink = 0f;
             panel.Add(actions);
 
             var createButton = MakeActionButton("新建", "ActCreateButton", OnCreateClicked);
@@ -1106,6 +1233,7 @@ namespace PowerCellStudio.Editor.Act
             _renameRow.style.flexDirection = FlexDirection.Row;
             _renameRow.style.alignItems = Align.Center;
             _renameRow.style.marginTop = 6f;
+            _renameRow.style.flexShrink = 0f;
             _renameRow.style.display = DisplayStyle.None;
             panel.Add(_renameRow);
 
@@ -1145,6 +1273,7 @@ namespace PowerCellStudio.Editor.Act
             _feedbackLabel.style.color = MutedColor;
             _feedbackLabel.style.whiteSpace = WhiteSpace.Normal;
             _feedbackLabel.style.marginTop = 6f;
+            _feedbackLabel.style.flexShrink = 0f;
             panel.Add(_feedbackLabel);
 
             return panel;
@@ -1189,7 +1318,9 @@ namespace PowerCellStudio.Editor.Act
                 return;
             }
 
-            _session.SearchText = evt.newValue ?? string.Empty;
+            var searchText = evt.newValue ?? string.Empty;
+            _sidebarModel?.SetFileSearch(searchText);
+            _session.SearchText = _sidebarModel == null ? searchText : _sidebarModel.FileTab.SearchText;
             RefreshFileList();
         }
 
@@ -1203,6 +1334,7 @@ namespace PowerCellStudio.Editor.Act
             var input = _rootField.value;
             if (_session.TrySetRootDirectory(input, out var error))
             {
+                _sidebarModel?.SetFileRootDirectoryDraft(_session.RootDirectory);
                 _rootField.SetValueWithoutNotify(_session.RootDirectory);
                 _rootError.style.display = DisplayStyle.None;
                 _rootError.text = string.Empty;
@@ -1414,9 +1546,11 @@ namespace PowerCellStudio.Editor.Act
 
         private void RefreshFileList()
         {
+            var searchText = _sidebarModel == null ? _session.SearchText : _sidebarModel.FileTab.SearchText;
+            _session.SearchText = searchText ?? string.Empty;
             var entries = _session.VisibleEntries;
             var allCount = _session.AllEntries.Count;
-            var query = (_session.SearchText ?? string.Empty).Trim();
+            var query = (searchText ?? string.Empty).Trim();
             _countLabel.text = query.Length == 0 ? allCount + " 个" : entries.Count + " / " + allCount + " 个";
 
             var content = _listScroll.contentContainer;
@@ -1444,9 +1578,9 @@ namespace PowerCellStudio.Editor.Act
                 }
             }
 
-            if (_searchField != null && _searchField.value != _session.SearchText)
+            if (_searchField != null && _searchField.value != (searchText ?? string.Empty))
             {
-                _searchField.SetValueWithoutNotify(_session.SearchText);
+                _searchField.SetValueWithoutNotify(searchText ?? string.Empty);
             }
         }
 
@@ -1585,8 +1719,8 @@ namespace PowerCellStudio.Editor.Act
             }
 
             AssetDatabase.SaveAssetIfDirty(asset);
-            ShowFeedback("已保存：" + _session.CurrentAssetPath, false);
-            ShowTimelineFeedback("已保存 Act（脏标记已清除）。", false);
+            ShowFeedback("已保存 Act 资产：" + _session.CurrentAssetPath, false);
+            ShowTimelineFeedback("已保存 Act 资产（只保存 Act，不保存专用 ACT 场景；场景请用 Unity 自己的保存场景入口）。", false);
             RefreshToolbar();
             RefreshTimelineFooter();
         }

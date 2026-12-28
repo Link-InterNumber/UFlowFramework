@@ -646,6 +646,108 @@ namespace PowerCellStudio.Tests
             Assert.That(b.LastRuntime.EnterCalls, Is.EqualTo(1), "B's boundary at 2s is ahead of the cursor and must not fire early.");
         }
 
+        // ---------------------------------------------------------------- OnTick deltaTime
+
+        [Test]
+        public void TickDelta_SteadyBoundaryAndMidStepEntry_SegmentsLocalAdvanceAndSumsToLocalTime()
+        {
+            var a = Probe("A", 0f, 2f);
+            var b = Probe("B", 0.3f, 0.4f);
+            var c = Probe("C", 0.3f, 1.2f);
+            TrackWith(a);
+            TrackWith(b);
+            TrackWith(c);
+            using var playback = CompilePrepared(_asset);
+
+            playback.Advance(0f);
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0f }, "zero first local");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0f }, "zero first step");
+
+            playback.Advance(0.25f);
+            playback.Advance(0.75f); // 0.25 -> 1.0 crosses B/C entry at 0.3 and B exit at 0.7.
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0f, 0.25f, 0.3f, 0.7f, 1f }, "A locals after big step");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0f, 0.25f, 0.05f, 0.4f, 0.3f }, "A deltas after big step");
+            AssertFloats(b.LastRuntime.TickLocals, new[] { 0.4f }, "B sampled at local length");
+            AssertFloats(b.LastRuntime.TickDeltas, new[] { 0.4f }, "B delta is active time since entry, not the outer step");
+            AssertFloats(c.LastRuntime.TickLocals, new[] { 0.4f, 0.7f }, "C locals after big step");
+            AssertFloats(c.LastRuntime.TickDeltas, new[] { 0.4f, 0.3f }, "C deltas after big step");
+
+            playback.AdvanceToEnd();
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0f, 0.25f, 0.3f, 0.7f, 1f, 1.5f, 2f }, "A locals to end");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0f, 0.25f, 0.05f, 0.4f, 0.3f, 0.5f, 0.5f }, "A deltas to end");
+            AssertFloats(c.LastRuntime.TickDeltas, new[] { 0.4f, 0.3f, 0.5f }, "C deltas to exit");
+            Assert.That(a.LastRuntime.TickDeltas.Sum(), Is.EqualTo(2f).Within(1e-5f));
+            Assert.That(b.LastRuntime.TickDeltas.Sum(), Is.EqualTo(0.4f).Within(1e-5f));
+            Assert.That(c.LastRuntime.TickDeltas.Sum(), Is.EqualTo(1.2f).Within(1e-5f));
+            Assert.That(a.LastRuntime.TickDeltas.All(d => d >= 0f), Is.True);
+        }
+
+        [Test]
+        public void TickDelta_OvershootClampsToRemainingLocalTime_AndRewindRestartsFromZero()
+        {
+            var a = Probe("A", 0f, 0.5f);
+            TrackWith(a);
+            using var playback = CompilePrepared(_asset);
+
+            playback.Advance(0f);
+            playback.Advance(5f);
+            Assert.That(playback.Time, Is.EqualTo(0.5f));
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0f, 0.5f }, "overshoot local");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0f, 0.5f }, "overshoot is clamped to actual local advance");
+
+            playback.RewindRound();
+            playback.Advance(0f);
+            playback.Advance(0.25f);
+            playback.AdvanceToEnd();
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0f, 0.5f, 0f, 0.25f, 0.5f }, "rewind resets local baseline");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0f, 0.5f, 0f, 0.25f, 0.25f }, "rewind resets delta baseline");
+        }
+
+        [Test]
+        public void TickDelta_AfterSeekRebuild_StartsFromEntryAndContinuesFromRebuiltLocal()
+        {
+            var a = Probe("A", 0f, 2f);
+            var b = Probe("B", 0.3f, 1.2f);
+            TrackWith(a);
+            TrackWith(b);
+            using var playback = CompilePrepared(_asset);
+
+            Assert.That(playback.Seek(1f), Is.True);
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0.3f, 1f }, "A locals after seek");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0.3f, 0.7f }, "A deltas after seek");
+            AssertFloats(b.LastRuntime.TickLocals, new[] { 0.7f }, "B locals after seek");
+            AssertFloats(b.LastRuntime.TickDeltas, new[] { 0.7f }, "B deltas after seek");
+
+            playback.Advance(0.5f);
+            // 1.0 -> 1.5 lands exactly on B's end: B settles and exits at its length, then A settles at target.
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0.3f, 1f, 1.5f }, "A locals after advance");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0.3f, 0.7f, 0.5f }, "A deltas after advance");
+            AssertFloats(b.LastRuntime.TickLocals, new[] { 0.7f, 1.2f }, "B locals after advance");
+            AssertFloats(b.LastRuntime.TickDeltas, new[] { 0.7f, 0.5f }, "B deltas after advance");
+
+            Assert.That(playback.Seek(0.5f), Is.True);
+            AssertFloats(a.LastRuntime.TickLocals, new[] { 0.3f, 1f, 1.5f, 0.3f, 0.5f }, "A locals after backward seek");
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0.3f, 0.7f, 0.5f, 0.3f, 0.2f }, "A deltas after backward seek");
+            AssertFloats(b.LastRuntime.TickLocals, new[] { 0.7f, 1.2f, 0.2f }, "B locals after backward seek");
+            AssertFloats(b.LastRuntime.TickDeltas, new[] { 0.7f, 0.5f, 0.2f }, "B deltas after backward seek");
+        }
+
+        [Test]
+        public void TickDelta_UsesSameRunnerSpeedScaledTimeBaseAsLocalTime()
+        {
+            var a = Probe("A", 0f, 2f);
+            TrackWith(a);
+            Assert.That(Runner.Play(_asset), Is.True, DescribeProblems(Runner.Problems));
+            Runner.Speed = 2f;
+            Runner.Tick(0.25f);
+            Assert.That(a.LastRuntime.LastTickLocal, Is.EqualTo(0.5f).Within(1e-5f));
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0.5f }, "speed-scaled first delta");
+            Runner.Tick(0.1f);
+            Assert.That(a.LastRuntime.LastTickLocal, Is.EqualTo(0.7f).Within(1e-5f));
+            AssertFloats(a.LastRuntime.TickDeltas, new[] { 0.5f, 0.2f }, "speed-scaled steady delta");
+            Runner.Stop();
+        }
+
         // ---------------------------------------------------------------- 异步 Prepare 门禁
 
         [Test]
@@ -1180,6 +1282,15 @@ namespace PowerCellStudio.Tests
             Assert.That(a.start, Is.EqualTo(0f));
             Assert.That(a.length, Is.EqualTo(2f));
             Assert.That(a.LastRuntime, Is.Not.Null);
+        }
+
+        private static void AssertFloats(IList<float> actual, float[] expected, string context)
+        {
+            Assert.That(actual.Count, Is.EqualTo(expected.Length), context + ": count");
+            for (var i = 0; i < expected.Length; i++)
+            {
+                Assert.That(actual[i], Is.EqualTo(expected[i]).Within(1e-5f), context + " at index " + i);
+            }
         }
     }
 }

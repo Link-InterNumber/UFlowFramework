@@ -459,8 +459,8 @@ namespace PowerCellStudio.Tests
             Assert.DoesNotThrow(() =>
             {
                 runtime.OnEnter(0f);
-                runtime.OnTick(0f);
-                runtime.OnTick(1f);
+                runtime.OnTick(0f, 0f);
+                runtime.OnTick(1f, 1f);
                 runtime.OnExit(1f);
                 runtime.OnRoundReset();
                 runtime.Dispose();

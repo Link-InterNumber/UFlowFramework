@@ -175,8 +175,8 @@ namespace PowerCellStudio.Editor.Act
             _root.Add(_clipInfo);
 
             AddSectionTitle(_root, "播放设置（SerializedProperty / Undo）");
-            _loopField = AddBoundField(_root, "loop", "循环（loop：源时间对 clip.length 取模）", "ActAnimationLoopField");
-            _speedField = AddBoundField(_root, "speedMultiplier", "速度倍率（speedMultiplier，默认 1）", "ActAnimationSpeedField");
+            _loopField = AddBoundField(_root, "loop", "循环", "ActAnimationLoopField");
+            _speedField = AddBoundField(_root, "speedMultiplier", "速度倍率", "ActAnimationSpeedField");
 
             AddSectionTitle(_root, "自然时长与有效倍率");
             _rateInfo = new Label();

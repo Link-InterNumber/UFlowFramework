@@ -27,15 +27,18 @@ namespace PowerCellStudio.Tests
     {
         private const string AssetKey = "UFlow.ActEditor.CurrentAssetPath";
         private const string SelectionKey = "UFlow.ActEditor.Selection";
+        private const string SidebarTabKey = "UFlow.ActEditor.ActiveSidebarTab";
         private const int PointerId = 0;
         private const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
         private string _savedAssetPath;
         private string _savedSelection;
+        private string _savedSidebarTab;
         private bool _windowWasOpen;
         private string _folder;
         private string _assetPath;
         private GameObject _source;
+        private ActPreviewSceneScope _scope;
         private EditorWindow _window;
         private ActEditorSession _session;
         private ActPreviewController _preview;
@@ -46,6 +49,8 @@ namespace PowerCellStudio.Tests
         {
             _savedAssetPath = SessionState.GetString(AssetKey, string.Empty);
             _savedSelection = SessionState.GetString(SelectionKey, string.Empty);
+            _savedSidebarTab = SessionState.GetString(SidebarTabKey, string.Empty);
+            SessionState.EraseString(SidebarTabKey);
             _windowWasOpen = Resources.FindObjectsOfTypeAll<EditorWindow>().Any(w => w != null && w.GetType() == typeof(ActEditorWindow));
             _cleanedUp = false;
 
@@ -73,8 +78,13 @@ namespace PowerCellStudio.Tests
             AssetDatabase.CreateAsset(asset, _assetPath);
             AssetDatabase.SaveAssets();
 
+            // Ticket 07：预览目标必须是当前活动专用 ACT 场景里的真实对象——用临时专用场景夹具替代旧的工作场景克隆源。
+            _scope = ActPreviewSceneScope.Begin("__ActPointerStage_");
+            _scope.CreateWorkScene();
+            var dedicated = _scope.CreateDedicatedScene();
             _source = new GameObject("ActPointerGestureSource");
             _source.transform.position = Vector3.zero;
+            _scope.SaveDedicatedScene(dedicated);
         }
 
         [TearDown]
@@ -93,11 +103,7 @@ namespace PowerCellStudio.Tests
             _cleanedUp = true;
             try
             {
-                if (_preview != null)
-                {
-                    _preview.Stop();
-                    _preview.SetSource(null);
-                }
+                _preview?.Stop();
             }
             catch (Exception)
             {
@@ -123,13 +129,25 @@ namespace PowerCellStudio.Tests
                 // 同上：恢复会话状态不应掩盖测试结果。
             }
 
+            try
+            {
+                _scope?.End();
+                _scope = null;
+            }
+            catch (Exception)
+            {
+                // 还原临时场景/设置。
+            }
+
             SessionState.SetString(AssetKey, _savedAssetPath ?? string.Empty);
             SessionState.SetString(SelectionKey, _savedSelection ?? string.Empty);
-
-            if (_source != null)
+            if (string.IsNullOrEmpty(_savedSidebarTab))
             {
-                UnityEngine.Object.DestroyImmediate(_source);
-                _source = null;
+                SessionState.EraseString(SidebarTabKey);
+            }
+            else
+            {
+                SessionState.SetString(SidebarTabKey, _savedSidebarTab);
             }
 
             if (!string.IsNullOrEmpty(_folder) && AssetDatabase.IsValidFolder(_folder))
@@ -264,13 +282,13 @@ namespace PowerCellStudio.Tests
             CancelTimelineGesture(_window);
 
             Assert.That(_session.Open(_assetPath), Is.True, "session.Open 测试 Act 失败：" + _assetPath);
-            Assert.That(_preview.SetSource(_source), Is.True, "预览源选择失败：" + _preview.LastActionMessage);
+            Assert.That(_preview.SetTarget(_source), Is.True, "预览目标选择失败：" + _preview.LastActionMessage);
 
             for (var i = 0; i < 180; i++)
             {
                 ruler = Ruler(_window);
                 if (ruler != null && ruler.panel != null && ruler.worldBound.width >= 200f &&
-                    _preview.State == ActPreviewState.Idle && _preview.Clone != null)
+                    _preview.State == ActPreviewState.Idle && _preview.Target != null)
                 {
                     break;
                 }
@@ -280,9 +298,9 @@ namespace PowerCellStudio.Tests
             }
 
             Assert.That(_preview.State, Is.EqualTo(ActPreviewState.Idle), "选定源后应为 Idle：" + _preview.GateReason);
-            Assert.That(_preview.Clone, Is.Not.Null, "预览克隆未建立");
+            Assert.That(_preview.Target, Is.SameAs(_source), "预览目标应为专用场景里的真实对象");
             Assert.That(ruler.worldBound.width, Is.GreaterThanOrEqualTo(200f), "新 Act 时间轴布局未刷新");
-            Assert.That(_preview.Clone.transform.eulerAngles.z, Is.EqualTo(0f).Within(0.6f), "克隆初始旋转应为 0");
+            Assert.That(_source.transform.eulerAngles.z, Is.EqualTo(0f).Within(0.6f), "目标初始旋转应为 0");
         }
 
         // ------------------------------------------------------------------ tests
@@ -295,7 +313,7 @@ namespace PowerCellStudio.Tests
             var root = _window.rootVisualElement;
             var ruler = Ruler(_window);
             var canvas = Canvas(_window);
-            var clone = _preview.Clone;
+            var target = _preview.Target;
             var pps = (float)ReadField(_window, "_pixelsPerSecond");
             var rulerY = ruler.worldBound.y + ruler.worldBound.height * 0.5f;
 
@@ -309,13 +327,13 @@ namespace PowerCellStudio.Tests
             Assert.That(PointerCaptureHelper.HasPointerCapture(canvas, PointerId), Is.False, "不得捕获时间轴子元素");
             Assert.That(_preview.State, Is.EqualTo(ActPreviewState.Paused), "擦洗后应暂停在被擦洗时刻：" + _preview.LastActionMessage);
             Assert.That(_preview.Time, Is.EqualTo(1.0f).Within(0.011f), "按下 1.0 s 的刻度尺后时间应为 1.0 s");
-            AssertEulerZ(clone, 45f, "1.0 s 时 0→90° 线性旋转应为 45°");
+            AssertEulerZ(target, 45f, "1.0 s 时 0→90° 线性旋转应为 45°");
 
             // -- PointerMove 到 1.5 s：修复前 move 被捕获吞掉，时间/克隆停在 1.0 s。
             SendMove(root, RulerTimeX(ruler, pps, 1.5f), rulerY);
             Assert.That(_preview.Time, Is.EqualTo(1.5f).Within(0.011f), "拖动到 1.5 s 时时间应跟随（move 必须到达 root 上的处理器）");
             Assert.That(_preview.State, Is.EqualTo(ActPreviewState.Paused));
-            AssertEulerZ(clone, 67.5f, "1.5 s 时旋转应为 67.5°");
+            AssertEulerZ(target, 67.5f, "1.5 s 时旋转应为 67.5°");
 
             // -- PointerUp：手势复位、捕获释放（修复前 up 收不到，_scrubActive 一直为 true）。
             SendUp(root, RulerTimeX(ruler, pps, 1.5f), rulerY);
@@ -323,7 +341,7 @@ namespace PowerCellStudio.Tests
             Assert.That(IsGestureBusy(_window), Is.False, "松开后不应再处于时间轴手势中");
             Assert.That(PointerCaptureHelper.HasPointerCapture(root, PointerId), Is.False, "松开后指针捕获必须释放");
             Assert.That(_preview.Time, Is.EqualTo(1.5f).Within(0.011f));
-            AssertEulerZ(clone, 67.5f, "松开时应保留 1.5 s 的旋转");
+            AssertEulerZ(target, 67.5f, "松开时应保留 1.5 s 的旋转");
 
             // -- 松手后窗口仍可交互：能点中节点块并选中它（修复前整个窗口点不动）。
             var rowCenterY = canvas.worldBound.y + ActTimelineLayout.RowHeight * 0.5f;
@@ -348,7 +366,7 @@ namespace PowerCellStudio.Tests
             Assert.That(((System.Collections.ICollection)ReadField(_window, "_selection")).Count, Is.EqualTo(0), "点击空白应清空选择");
             Assert.That((float)ReadField(_window, "_playheadTime"), Is.EqualTo(0.75f).Within(0.011f), "点击空白应把播放头移动到 0.75 s");
             Assert.That(_preview.Time, Is.EqualTo(0.75f).Within(0.011f));
-            AssertEulerZ(clone, 33.75f, "0.75 s 时旋转应为 33.75°");
+            AssertEulerZ(target, 33.75f, "0.75 s 时旋转应为 33.75°");
             Assert.That(PointerCaptureHelper.HasPointerCapture(root, PointerId), Is.False);
         }
 
@@ -387,7 +405,7 @@ namespace PowerCellStudio.Tests
             Assert.That(IsGestureBusy(_window), Is.False);
             Assert.That((float)ReadField(_window, "_playheadTime"), Is.EqualTo(0.5f).Within(0.011f), "捕获中断后仍应能点击空白移动播放头");
             Assert.That(_preview.Time, Is.EqualTo(0.5f).Within(0.011f));
-            AssertEulerZ(_preview.Clone, 22.5f, "0.5 s 时旋转应为 22.5°");
+            AssertEulerZ(_preview.Target, 22.5f, "0.5 s 时旋转应为 22.5°");
         }
     }
 }

@@ -98,7 +98,7 @@ namespace PowerCellStudio.Tests
                 _light.intensity = _from;
             }
 
-            public override void OnTick(float localTime)
+            public override void OnTick(float localTime, float deltaTime)
             {
                 // 热路径：只做算术并写目标字段，不分配、不查组件、不拼字符串。
                 var u = _length > 0f ? Mathf.Clamp01(localTime / _length) : 1f;

@@ -150,7 +150,7 @@ namespace PowerCellStudio.Tests
                 Log.Add("Enter:" + localTime.ToString("0.##"));
             }
 
-            public override void OnTick(float localTime)
+            public override void OnTick(float localTime, float deltaTime)
             {
                 TickCalls++;
                 TickTimes.Add(localTime);
@@ -431,8 +431,8 @@ namespace PowerCellStudio.Tests
             Assert.That(recording.PrepareCalls, Is.EqualTo(1));
             Assert.That(results, Is.EqualTo(new[] { true }));
             recording.OnEnter(0f);
-            recording.OnTick(0.25f);
-            recording.OnTick(0.5f);
+            recording.OnTick(0.25f, 0.25f);
+            recording.OnTick(0.5f, 0.25f);
             recording.OnExit(0.5f);
             recording.Dispose();
             Assert.That(recording.EnterCalls, Is.EqualTo(1));
@@ -449,7 +449,7 @@ namespace PowerCellStudio.Tests
             plain.Prepare(plainResults.Add);
             plain.Prepare(null);
             plain.OnEnter(0f);
-            plain.OnTick(1f);
+            plain.OnTick(1f, 1f);
             plain.OnExit(1f);
             plain.Dispose();
             Assert.That(plainResults, Is.EqualTo(new[] { true }));
