@@ -22,7 +22,7 @@
 | 项目 | 内容 |
 |------|------|
 | Package Name | `com.powercellstudio.uflowframework` |
-| 当前版本 | `1.7.1` |
+| 当前版本 | `1.8.0` |
 | Unity 版本 | `2022.3` 或更高版本 |
 | 许可证 | [MIT License](LICENSE) |
 | 推荐分支 | `release` |

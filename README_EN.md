@@ -20,7 +20,7 @@
 | Item | Value |
 |------|-------|
 | Package Name | `com.powercellstudio.uflowframework` |
-| Current Version | `1.7.1` |
+| Current Version | `1.8.0` |
 | Unity Version | `2022.3` or later |
 | License | [MIT License](LICENSE) |
 | Recommended Branch | `release` |

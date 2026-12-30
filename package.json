@@ -1,6 +1,6 @@
 {
     "name": "com.powercellstudio.uflowframework",
-    "version": "1.7.1",
+    "version": "1.8.0",
     "displayName": "UFlow Framework",
     "description": "A Unity client framework providing UI, module management, event dispatching, localization, configuration tools, persistence, pooling, FSM, async utilities, editor tools, and build helpers.",
     "unity": "2022.3",
