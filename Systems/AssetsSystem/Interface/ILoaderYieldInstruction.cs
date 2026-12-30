@@ -6,10 +6,12 @@ namespace PowerCellStudio
     {
         public bool isDone { get; }
         public bool autoRelease { get; }
+        internal void Fail();
+        internal bool SetAsset(object loadedAsset);
     }
     
     public interface ILoaderYieldInstruction<T> : ILoaderYieldInstruction
     {
-        
+        public void SetAsset(T loadedAsset);
     }
 }

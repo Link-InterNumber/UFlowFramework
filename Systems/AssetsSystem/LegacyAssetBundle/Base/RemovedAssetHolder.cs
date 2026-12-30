@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace PowerCellStudio
@@ -22,6 +22,8 @@ namespace PowerCellStudio
 
         public void Push(string bundleName, AssetBundle bundle, float duration)
         {
+            if (string.IsNullOrEmpty(bundleName)) return;
+            if (_map.ContainsKey(bundleName)) return;
             var data = new RemovedAssetHolderData
             {
                 bundleName = bundleName,
@@ -42,9 +44,7 @@ namespace PowerCellStudio
                 {
                     if (_removedAssetBuffer[i].bundleName == bundleName)
                     {
-                        var data = _removedAssetBuffer[i];
-                        data.time = 0;
-                        _removedAssetBuffer[i] = data;
+                        _removedAssetBuffer.RemoveAt(i);
                         break;
                     }
                 }

@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace PowerCellStudio
@@ -39,6 +39,7 @@ namespace PowerCellStudio
         {
             foreach (var loaderYieldInstruction in _onloading.Values)
             {
+                loaderYieldInstruction?.SetAsset(null);
                 AssetUtils.ReleaseLoadHandler<AssetBundle>(loaderYieldInstruction);
             }
             _onloading.Clear();

@@ -34,9 +34,10 @@ namespace PowerCellStudio
             }
             _loadPlan = new LoadPlan();
             _loadedAssets = new LoadedCache<Object>();
-            _loadingAssets = new AssetLoadingHolder<Object>();
+            _loadingAssets = new AssetLoadingHolder();
             _loadedBundles = new LoadedCache<AssetBundle>();
             _loadingBundles = new BundleLoadingHolder();
+            _bundleRefCountBuffer.Clear();
             _removedAssetHolder = new GameObject("RemovedAssetHolder").AddComponent<RemovedAssetHolder>();
             GameObject.DontDestroyOnLoad(_removedAssetHolder.gameObject);
             
@@ -91,6 +92,7 @@ namespace PowerCellStudio
             _loadedBundles.Clear();
             
             _loadingBundles.Clear();
+            _bundleRefCountBuffer.Clear();
             if (_removedAssetHolder)
             {
                 _removedAssetHolder.Clear();
@@ -118,12 +120,15 @@ namespace PowerCellStudio
                 yield return null;
             }
             initProcess = 0.9f;
-            _loadedBundles.TryGetCache("default", out var loaded);
-            if (!loaded)
+            if ((_loadedBundles.TryGetCache("default", out var loaded) && loaded)
+                || (_removedAssetHolder && _removedAssetHolder.IsHolding("default")))
+            {
+                AddBundleRef("default");
+            }
+            else
             {
                 AssetLogger.LogError("default bundle did not exit!");
             }
-            AddBundleRef("default");
             _inited = true;
             AssetLogger.Log("AssetsBundleManager inited successfully");
             initProcess = 1f;

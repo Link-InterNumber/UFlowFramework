@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace PowerCellStudio
 {
@@ -8,10 +8,10 @@ namespace PowerCellStudio
         private int _refCount;
         public int refCount => _refCount;
         
-        public CacheRef(T asset)
+        public CacheRef(T asset, int disposeRefLine)
         {
             _asset = asset;
-            _refCount = 0;
+            _refCount = disposeRefLine;
         }
         
         public T asset => _asset;
@@ -20,16 +20,16 @@ namespace PowerCellStudio
 
         public void AddRef(int addValue)
         {
-            if (!_asset) return;
+            if (addValue <= 0) return;
             if (_refCount < 0) _refCount = 0;
             _refCount += addValue;
         }
 
         public void DeRef(int delValue)
         {
-            if (!_asset) return;
-            if (_refCount < 1) return;
+            if (_refCount < 1 || delValue <= 0) return;
             _refCount -= delValue;
+            if (_refCount < 0) _refCount = 0;
         }
 
         public void Dispose()

@@ -17,6 +17,8 @@ namespace PowerCellStudio
         {
             if (_manager == null || string.IsNullOrEmpty(_address)) return;
             _manager.DelAssetRef(_address);
+            _manager = null;
+            _address = null;
         }
     }
 }

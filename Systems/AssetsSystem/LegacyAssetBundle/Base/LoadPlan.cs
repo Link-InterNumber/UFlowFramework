@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using UnityEngine.Pool;
 
@@ -31,7 +31,20 @@ namespace PowerCellStudio
         {
             if (_loadPlan.TryGetValue(bundleName, out var plan))
             {
-                plan.Add((assetPath, assetType));
+                var planType = assetType;
+                var existing = default((string, Type));
+                var found = false;
+                foreach (var item in plan)
+                {
+                    if (item.Item1 != assetPath) continue;
+                    if (item.Item2 == assetType) return;
+                    existing = item;
+                    found = true;
+                    planType = typeof(UnityEngine.Object);
+                    break;
+                }
+                if (found) plan.Remove(existing);
+                plan.Add((assetPath, planType));
             }
             else
             {
@@ -39,6 +52,25 @@ namespace PowerCellStudio
                 plan.Add((assetPath, assetType));
                 _loadPlan[bundleName] = plan;
             }
+        }
+
+        public bool TryMergePlanType(string bundleName, string assetPath, Type assetType)
+        {
+            if (!_loadPlan.TryGetValue(bundleName, out var plan)) return false;
+            var existing = default((string, Type));
+            var found = false;
+            foreach (var item in plan)
+            {
+                if (item.Item1 != assetPath) continue;
+                if (item.Item2 == assetType) return true;
+                existing = item;
+                found = true;
+                break;
+            }
+            if (!found) return false;
+            plan.Remove(existing);
+            plan.Add((assetPath, typeof(UnityEngine.Object)));
+            return true;
         }
 
         public bool TryGetPlan(string bundleName, out HashSet<(string, Type)> plan)

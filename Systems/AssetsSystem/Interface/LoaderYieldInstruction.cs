@@ -11,7 +11,7 @@ namespace PowerCellStudio
     public delegate void OnLoadFailed();
     public delegate void OnDone<T>(LoaderYieldInstruction<T> instruction) where T : class;
 
-    public class LoaderYieldInstruction<T> : CustomYieldInstruction, ILoaderYieldInstruction
+    public class LoaderYieldInstruction<T> : CustomYieldInstruction, ILoaderYieldInstruction<T>
         where T : class
     {
         public override bool keepWaiting => !isDone;
@@ -104,6 +104,27 @@ namespace PowerCellStudio
         internal void AddAutoReleaseHandle(OnDone<T> callback)
         {
             _onDone = callback;
+        }
+
+        void ILoaderYieldInstruction.Fail()
+        {
+            SetAsset(null);
+        }
+
+        bool ILoaderYieldInstruction.SetAsset(object loadedAsset)
+        {
+            if (loadedAsset == null)
+            {
+                SetAsset(null);
+                return true;
+            }
+            if (loadedAsset is not T targetAsset)
+            {
+                SetAsset(null);
+                return false;
+            }
+            SetAsset(targetAsset);
+            return true;
         }
 
         /// <summary>

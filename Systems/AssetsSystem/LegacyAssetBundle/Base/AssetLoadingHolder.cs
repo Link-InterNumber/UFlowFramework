@@ -1,16 +1,16 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Pool;
 
 namespace PowerCellStudio
 {
-    public class AssetLoadingHolder<T>  where T : Object
+    public class AssetLoadingHolder
     {
-        private Dictionary<string, List<LoaderYieldInstruction<T>>>  _onloading;
+        private Dictionary<string, List<ILoaderYieldInstruction>>  _onloading;
         
         public AssetLoadingHolder()
         {
-            _onloading = new Dictionary<string, List<LoaderYieldInstruction<T>>>();
+            _onloading = new Dictionary<string, List<ILoaderYieldInstruction>>();
         }
 
         public void Clear()
@@ -22,10 +22,10 @@ namespace PowerCellStudio
                     var loadHandler = handler[i];
                     if (loadHandler != null)
                     {
-                        AssetUtils.ReleaseLoadHandler<T>(loadHandler);
+                        loadHandler.Fail();
                     }
                 }
-                ListPool<LoaderYieldInstruction<T>>.Release(handler);
+                ListPool<ILoaderYieldInstruction>.Release(handler);
             }
             _onloading.Clear();
         }
@@ -39,36 +39,36 @@ namespace PowerCellStudio
         {
             if (_onloading.TryGetValue(assetPath, out var handler))
             {
-                ListPool<LoaderYieldInstruction<T>>.Release(handler);
+                ListPool<ILoaderYieldInstruction>.Release(handler);
                 _onloading.Remove(assetPath);
             }
         }
         
-        public bool TryGetLoadingHandle(string assetPath, out List<LoaderYieldInstruction<T>> handlerChain)
+        public bool TryGetLoadingHandle(string assetPath, out List<ILoaderYieldInstruction> handlerChain)
         {
             return _onloading.TryGetValue(assetPath, out handlerChain);
         }
 
-        public void AddLoadingHandle(string assetPath, LoaderYieldInstruction<T> handler)
+        public void AddLoadingHandle(string assetPath, ILoaderYieldInstruction handler)
         {
-            if (handler == null)
-            {
-                AssetLogger.LogError($"Trying to add null handler for asset {assetPath}");
-                return;
-            }
+            // if (handler == null)
+            // {
+            //     AssetLogger.LogError($"Trying to add null handler for asset {assetPath}");
+            //     return;
+            // }
             if (_onloading.TryGetValue(assetPath, out var handlerChain))
             {
                 handlerChain.Add(handler);
             }
             else
             {
-                handlerChain = ListPool<LoaderYieldInstruction<T>>.Get();
+                handlerChain = ListPool<ILoaderYieldInstruction>.Get();
                 handlerChain.Add(handler);
                 _onloading[assetPath] = handlerChain;
             }
         }
 
-        public int SetLoaded(string assetPath, T asset)
+        public int SetLoaded(string assetPath, Object asset)
         {
             var refCount = 0;
             if (_onloading.TryGetValue(assetPath, out var handler))
@@ -76,10 +76,15 @@ namespace PowerCellStudio
                 foreach (var h in handler)
                 {
                     if (h == null || h.isDone) continue;
-                    h.SetAsset(asset);
+                    if (asset == null)
+                    {
+                        h.Fail();
+                        continue;
+                    }
+                    if (!h.SetAsset(asset)) continue;
                     refCount++;
                 }
-                ListPool<LoaderYieldInstruction<T>>.Release(handler);
+                ListPool<ILoaderYieldInstruction>.Release(handler);
             }
             _onloading.Remove(assetPath);
             return refCount;

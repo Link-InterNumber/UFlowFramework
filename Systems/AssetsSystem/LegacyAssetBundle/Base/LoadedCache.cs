@@ -34,10 +34,10 @@ namespace PowerCellStudio
             return false;
         }
 
-        public void AddCache(string assetPath, T asset)
+        public void AddCache(string assetPath, T asset, int disposeRefLine)
         {
             if (!asset) return;
-            var assetRef =  new CacheRef<T>(asset);
+            var assetRef =  new CacheRef<T>(asset, disposeRefLine);
             _cache[assetPath] = assetRef;
         }
 
@@ -54,7 +54,7 @@ namespace PowerCellStudio
             }
         }
 
-        public IEnumerable<T> ClearUnusedAssets()
+        public IEnumerable<(string, T)> ClearUnusedAssets()
         {
             var keysToRemove = ListPool<string>.Get();
             foreach (var cacheValue in _cache)
@@ -62,7 +62,7 @@ namespace PowerCellStudio
                 if (!cacheValue.Value.isAlive)
                 {
                     keysToRemove.Add(cacheValue.Key);
-                    yield return cacheValue.Value.asset;
+                    yield return (cacheValue.Key, cacheValue.Value.asset);
                 }
             }
             foreach (var key in keysToRemove)

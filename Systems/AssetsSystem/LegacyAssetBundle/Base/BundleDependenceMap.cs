@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.Pool;
@@ -19,6 +20,7 @@ namespace PowerCellStudio
 
         public string[] GetBundleDependencies(string bundleName)
         {
+            if (manifest == null) return Array.Empty<string>();
             if (dependencies.TryGetValue(bundleName, out var dependenciesArray))
             {
                 return dependenciesArray;

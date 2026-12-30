@@ -1,8 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
-using UnityEngine.SceneManagement;
+using UnityEngine.Pool;
 using Object = UnityEngine.Object;
 
 namespace PowerCellStudio
@@ -14,7 +15,7 @@ namespace PowerCellStudio
         // 计划加载的资源，key为BundleName，value为资源路径列表
         private LoadPlan _loadPlan;
         private LoadedCache<Object> _loadedAssets;
-        private AssetLoadingHolder<Object> _loadingAssets;
+        private AssetLoadingHolder _loadingAssets;
 
         private IEnumerator InitPathMap()
         {
@@ -24,73 +25,82 @@ namespace PowerCellStudio
             initProcess = 1f;
         }
 
-        public bool IsAssetLoading(string assetPath)
-        {
-            return _loadingAssets.IsLoading(assetPath);
-        }
+        public bool IsAssetLoading(string assetPath) => _loadingAssets.IsLoading(assetPath);
 
         public void DelAssetRef(string assetPath, int delCount = 1)
         {
+            if (string.IsNullOrEmpty(assetPath) || delCount <= 0) return;
             if (_loadingAssets.IsLoading(assetPath))
             {
-                _loadingAssets.TryGetLoadingHandle(assetPath, out var handlerChain);
-                if (handlerChain != null)
+                if (!_loadingAssets.TryGetLoadingHandle(assetPath, out var handlerChain) || handlerChain == null)
+                    return;
+                var removeCount = Math.Min(delCount, handlerChain.Count);
+                if (removeCount <= 0) return;
+                var removedHandlers = ListPool<ILoaderYieldInstruction>.Get();
+                for (var i = 0; i < removeCount; i++)
                 {
-                    var removeCount = Math.Min(delCount, handlerChain.Count);
-                    for (int i = 0; i < removeCount; i++)
-                    {
-                        var lastHandler = handlerChain[handlerChain.Count - 1];
-                        handlerChain.RemoveAt(handlerChain.Count - 1);
-                        lastHandler.SetAsset(null);
-                    }
-                    if (handlerChain.Count == 0)
-                    {
-                        _loadingAssets.RemoveLoading(assetPath);
-                        var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
-                        _loadPlan.RemovePlan(bundleName, assetPath);
-                    }
+                    var lastIndex = handlerChain.Count - 1;
+                    var lastHandler = handlerChain[lastIndex];
+                    handlerChain.RemoveAt(lastIndex);
+                    if (lastHandler != null)
+                        removedHandlers.Add(lastHandler);
                 }
+                if (handlerChain.Count == 0)
+                {
+                    _loadingAssets.RemoveLoading(assetPath);
+                    var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
+                    if (!string.IsNullOrEmpty(bundleName))
+                        _loadPlan.RemovePlan(bundleName, assetPath);
+                }
+                for (var i = 0; i < removedHandlers.Count; i++)
+                {
+                    removedHandlers[i]?.Fail();
+                }
+                ListPool<ILoaderYieldInstruction>.Release(removedHandlers);
                 return;
             }
-            if (_loadedAssets.TryDelRef(assetPath, delCount, out _))
-            {
-                _loadedAssets.RemoveCache(assetPath);
-                // Resources.UnloadAsset(asset);
-                var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
-                DelBundleRef(bundleName, 1);
-            }
+            
+            if (!_loadedAssets.TryDelRef(assetPath, delCount, out _)) return;
+            _loadedAssets.RemoveCache(assetPath);
+            var owningBundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
+            if (!string.IsNullOrEmpty(owningBundleName))
+                DelBundleRef(owningBundleName, 1);
         }
 
         public T LoadAsset<T>(string assetPath)
             where T : Object
         {
-            if (_loadedAssets.TryGetCache(assetPath, out var cache) && cache is T cachedAsset && cachedAsset)
+            if (_loadedAssets.TryGetCache(assetPath, out var cache))
             {
-                _loadedAssets.AddRef(assetPath, 1);
-                return cachedAsset;
+                if (cache is T cachedAsset && cachedAsset)
+                {
+                    _loadedAssets.AddRef(assetPath, 1);
+                    return cachedAsset;
+                }
+                if (cache) return null;
+                RemoveInvalidCache(assetPath);
             }
 
             var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
-            if (string.IsNullOrEmpty(bundleName))
-            {
+            if (string.IsNullOrEmpty(bundleName)) 
                 return null;
-            }
-            if (!GetAssetBundle(bundleName, out var bundle)) 
+            if (!GetAssetBundle(bundleName, out var bundle))
                 return null;
+            AddBundleRef(bundleName, 1);
 
             T asset = null;
             if (AssetUtils.TryGetSubAssetName(assetPath, out var mainPath, out var subAssetName))
             {
                 var assets = bundle.LoadAssetWithSubAssets<T>(mainPath);
-                if (assets == null)
-                    return null;
-
-                foreach (var a in assets)
+                if (assets != null)
                 {
-                    if (a == null || a.name != subAssetName || a is not T matched) 
-                        continue;
-                    asset = matched;
-                    break;
+                    foreach (var a in assets)
+                    {
+                        if (a == null || a.name != subAssetName || a is not T matched)
+                            continue;
+                        asset = matched;
+                        break;
+                    }
                 }
             }
             else
@@ -98,72 +108,72 @@ namespace PowerCellStudio
                 asset = bundle.LoadAsset<T>(assetPath);
             }
 
-            if (asset)
+            if (!asset)
             {
-                _loadedAssets.AddCache(assetPath, asset);
-                _loadedAssets.AddRef(assetPath, 1);
+                DelBundleRef(bundleName, 1);
+                return null;
             }
+            _loadedAssets.AddCache(assetPath, asset, disposeRefLine);
+            _loadedAssets.AddRef(assetPath, 1);
             return asset;
         }
 
-        public void LoadAssetsFromBundleAsync<T>(string bundleName, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail) 
+        public void LoadAssetsFromBundleAsync<T>(string bundleName, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail)
             where T : Object
         {
+            if (string.IsNullOrEmpty(bundleName))
+            {
+                onFail?.Invoke();
+                return;
+            }
             var loadedBundle = GetUseableBundle(bundleName);
             if (loadedBundle)
             {
-                loadedBundle.LoadAllAssetsAsync<T>().completed += operation =>
-                {
-                    var assetRequest = operation as AssetBundleRequest;
-                    var assets = assetRequest?.allAssets;
-                    if (assets == null)
-                    {
-                        onFail?.Invoke();
-                        return;
-                    }
-                    onSuccess?.Invoke(assets as IList<T>);
-                };
+                AddBundleRef(bundleName, 1);
+                LoadAllAssetsFromBundle(loadedBundle, bundleName, onSuccess, onFail);
                 return;
             }
             Action<AssetBundle> onLoaded = bundle =>
             {
-                if (bundle == null)
+                if (!bundle)
                 {
                     onFail?.Invoke();
                     return;
                 }
                 AddBundleRef(bundleName, 1);
-                bundle.LoadAllAssetsAsync<T>().completed += operation =>
-                {
-                    var assetRequest = operation as AssetBundleRequest;
-                    var assets = assetRequest?.allAssets;
-                    DelBundleRef(bundleName, 1);
-                    if (assets == null)
-                    {
-                        onFail?.Invoke();
-                        return;
-                    }
-                    onSuccess?.Invoke(assets as IList<T>);
-                };
+                LoadAllAssetsFromBundle(bundle, bundleName, onSuccess, onFail);
             };
             _coroutineRunner.StartCoroutine(AsyncLoadAssetsBundleHandler(bundleName, onLoaded));
         }
 
+        private void LoadAllAssetsFromBundle<T>(AssetBundle bundle, string bundleName, OnLoadSuccess<IList<T>> onSuccess, OnLoadFailed onFail)
+            where T : Object
+        {
+            bundle.LoadAllAssetsAsync<T>().completed += operation =>
+            {
+                var assetRequest = operation as AssetBundleRequest;
+                var assets = assetRequest?.allAssets;
+                DelBundleRef(bundleName, 1);
+                if (assets == null)
+                {
+                    onFail?.Invoke();
+                    return;
+                }
+                var results = assets.OfType<T>().ToArray();
+                onSuccess?.Invoke(results);
+            };
+        }
+
         public void PreloadAsset(string assetPath)
         {
-            if (_loadedAssets.TryGetCache(assetPath, out var asset) && asset)
+            if (_loadedAssets.TryGetCache(assetPath, out var asset))
             {
-                return;
+                if (asset) return;
+                RemoveInvalidCache(assetPath);
             }
-            if (_loadingAssets.IsLoading(assetPath))
-            {
-                return;
-            }
+            if (_loadingAssets.IsLoading(assetPath)) return;
             var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
-            if (string.IsNullOrEmpty(bundleName))
-            {
-                return;
-            }
+            if (string.IsNullOrEmpty(bundleName)) return;
             _loadPlan.AddPlan(bundleName, assetPath, typeof(Object));
             _loadingAssets.AddLoadingHandle(assetPath, null);
             GetAssetsBundleAsync(bundleName);
@@ -173,20 +183,26 @@ namespace PowerCellStudio
             where T : Object
         {
             if (loadAssetRequest == null) return;
-            if (_loadedAssets.TryGetCache(assetPath, out var asset) && asset is T cachedAsset && cachedAsset)
+            if (_loadedAssets.TryGetCache(assetPath, out var asset))
             {
-                _loadedAssets.AddRef(assetPath, 1);
-                loadAssetRequest.SetAsset(cachedAsset);
-                return;
+                if (asset is T cachedAsset && cachedAsset)
+                {
+                    _loadedAssets.AddRef(assetPath, 1);
+                    loadAssetRequest.SetAsset(cachedAsset);
+                    return;
+                }
+                if (asset)
+                {
+                    loadAssetRequest.SetAsset(null);
+                    return;
+                }
+                RemoveInvalidCache(assetPath);
             }
 #if UNITY_EDITOR
             if (LoadSampleCollector.instance != null)
             {
                 var hashCode = loadAssetRequest.GetHashCode();
-                if (!LoadSampleCollector.instance.HasLoadSample(hashCode))
-                {
-                    LoadSampleCollector.instance.BeginLoad(assetPath, _bundleIndex.GetBundleNameByAsset(assetPath), hashCode);
-                }
+                LoadSampleCollector.instance.BeginLoad(assetPath, _bundleIndex.GetBundleNameByAsset(assetPath), hashCode);
                 LoadSampleCollector.instance.SetLoadState(hashCode, LoadState.LoadingBundle);
                 loadAssetRequest.OnLoadCompleted((_, _) =>
                 {
@@ -196,7 +212,10 @@ namespace PowerCellStudio
 #endif
             if (_loadingAssets.IsLoading(assetPath))
             {
-                _loadingAssets.AddLoadingHandle(assetPath, loadAssetRequest as LoaderYieldInstruction<Object>);
+                var loadingBundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
+                if (!string.IsNullOrEmpty(loadingBundleName))
+                    _loadPlan.TryMergePlanType(loadingBundleName, assetPath, typeof(T));
+                _loadingAssets.AddLoadingHandle(assetPath, loadAssetRequest);
                 return;
             }
             var bundleName = _bundleIndex.GetBundleNameByAsset(assetPath);
@@ -206,7 +225,7 @@ namespace PowerCellStudio
                 return;
             }
             _loadPlan.AddPlan(bundleName, assetPath, typeof(T));
-            _loadingAssets.AddLoadingHandle(assetPath, loadAssetRequest as LoaderYieldInstruction<Object>);
+            _loadingAssets.AddLoadingHandle(assetPath, loadAssetRequest);
             GetAssetsBundleAsync(bundleName);
         }
 
@@ -215,18 +234,17 @@ namespace PowerCellStudio
             if (!bundle)
             {
                 _loadingAssets.SetLoaded(assetPath, null);
+                DelBundleRef(bundleName, 1);
                 return;
             }
 #if UNITY_EDITOR
-            if (LoadSampleCollector.instance != null)
+            if (LoadSampleCollector.instance != null && _loadingAssets.TryGetLoadingHandle(assetPath, out var handlers))
             {
-                if (_loadingAssets.TryGetLoadingHandle(assetPath, out var handlers))
+                for (var i = 0; i < handlers.Count; i++)
                 {
-                    for (var i = 0; i < handlers.Count; i++)
-                    {
-                        var handler = handlers[i];
-                        LoadSampleCollector.instance.SetLoadState(handler.GetHashCode(), LoadState.LoadingAsset);
-                    }
+                    var handler = handlers[i];
+                    if (handler == null) continue;
+                    LoadSampleCollector.instance.SetLoadState(handler.GetHashCode(), LoadState.LoadingAsset);
                 }
             }
 #endif
@@ -239,64 +257,55 @@ namespace PowerCellStudio
                     var assets = operationHandle?.allAssets;
                     if (assets == null)
                     {
-                        _loadingAssets.SetLoaded(assetPath, null);
-                        DelBundleRef(bundleName, 1);
+                        FailAssetLoad(bundleName, assetPath);
                         return;
                     }
                     foreach (var a in assets)
                     {
                         if (a == null) continue;
-                        if (a.name == subAssetName)
-                        {
-                            _loadedAssets.AddCache(assetPath, a);
-                            var refCount = _loadingAssets.SetLoaded(assetPath, a);
-                            _loadedAssets.AddRef(assetPath, refCount);
-                            return;
-                        }
+                        if (a.name != subAssetName) continue;
+                        if (!assetType.IsInstanceOfType(a)) continue;
+                        CacheLoadedAsset(assetPath, a);
+                        return;
                     }
-                    _loadingAssets.SetLoaded(assetPath, null);
-                    DelBundleRef(bundleName, 1);
+                    FailAssetLoad(bundleName, assetPath);
                 };
             }
             else
             {
                 var assetRequest = bundle.LoadAssetAsync(assetPath, assetType);
-                assetRequest.completed += (operation) =>
+                assetRequest.completed += operation =>
                 {
                     var operationHandle = operation as AssetBundleRequest;
-                    if(operationHandle == null || !operationHandle.asset)
+                    if (operationHandle == null || !operationHandle.asset)
                     {
-                        _loadingAssets.SetLoaded(assetPath, null);
-                        DelBundleRef(bundleName, 1);
+                        FailAssetLoad(bundleName, assetPath);
                         return;
                     }
-                    var asset = operationHandle.asset;
-                    _loadedAssets.AddCache(assetPath, asset);
-                    var refCount = _loadingAssets.SetLoaded(assetPath, asset);
-                    _loadedAssets.AddRef(assetPath, refCount);
+                    CacheLoadedAsset(assetPath, operationHandle.asset);
                 };
             }
         }
 
-        public void LoadScene(string sceneName, Action onComplete, Action onFailed, bool unLoadOtherScene = false)
+        private void CacheLoadedAsset(string assetPath, Object asset)
         {
-            var handler = SceneManager.LoadSceneAsync(sceneName, unLoadOtherScene ? LoadSceneMode.Single : LoadSceneMode.Additive);
-            handler.completed += (operation) =>
-            {
-                if (operation.isDone)
-                {
-                    onComplete?.Invoke();
-                }
-                else
-                {
-                    onFailed?.Invoke();
-                }
-            };
+            _loadedAssets.AddCache(assetPath, asset, disposeRefLine);
+            var refCount = _loadingAssets.SetLoaded(assetPath, asset);
+            _loadedAssets.AddRef(assetPath, refCount);
         }
 
-        public void UnloadScene(string name)
+        private void FailAssetLoad(string bundleName, string assetPath)
         {
-            SceneManager.UnloadSceneAsync(name);
+            _loadingAssets.SetLoaded(assetPath, null);
+            DelBundleRef(bundleName, 1);
+        }
+
+        private void RemoveInvalidCache(string assetPath)
+        {
+            _loadedAssets.RemoveCache(assetPath);
+            var bundleName = _bundleIndex?.GetBundleNameByAsset(assetPath);
+            if (!string.IsNullOrEmpty(bundleName))
+                DelBundleRef(bundleName, 1);
         }
     }
 }

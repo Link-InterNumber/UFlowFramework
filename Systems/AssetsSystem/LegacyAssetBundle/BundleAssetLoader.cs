@@ -139,31 +139,6 @@ namespace PowerCellStudio
             return false;
         }
 
-        // public void Merge(IAssetLoader other)
-        // {
-        //     if (other == null || other.index == this.index || !other.spawned) return;
-        //     if (other.IsAnyLoading())
-        //     {
-        //         AssetLogger.LogError($"Trying to merge loader {other.index} into {this.index} while it still has loading assets. This may cause unexpected behavior.");
-        //         return;
-        //     }
-        //     if (other is BundleAssetLoader otherLoader)
-        //     {
-        //         foreach (var kvp in otherLoader._refCount)
-        //         {
-        //             if (!_refCount.ContainsKey(kvp.Key))
-        //             {
-        //                 _refCount.Add(kvp.Key, kvp.Value);
-        //             }
-        //             else
-        //             {
-        //                 _refCount[kvp.Key] += kvp.Value;
-        //             }
-        //         }
-        //         otherLoader._refCount.Clear();
-        //     }
-        // }
-
         private void OnLoadFinish<T>(T asset, string address) where T : Object
         {
             if(!asset)
@@ -311,38 +286,7 @@ namespace PowerCellStudio
 
         public void AsyncLoadNInstantiate(string address, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
         {
-            if (!isValid)
-            {
-                AssetLogger.LogError($"Release Asset Failed, Loader is not valid, address:[{address}]");
-                return;
-            }
-#if UNITY_EDITOR
-            address = AssetUtils.EditorCheckPath(address);
-            if (!AssetsBundleManager.simulateAssetBundleInEditor)
-            {
-                EditorSimulateLoad<GameObject>(address, Time.unscaledDeltaTime * Random.Range(1,5), (loaded) =>
-                {
-                    var go = GameObject.Instantiate(loaded);
-                    var autoClean = go.AddComponent<ABGameObjectSelfCleanup>();
-                    autoClean.Set(_assetsBundleManager, address);
-                    onSuccess?.Invoke(go);
-                }, onFail);
-                return;
-            }
-#endif
-            var loadRequest = AssetUtils.GetLoadHandler<GameObject>(address, true);
-            _assetsBundleManager.LoadAssetAsync<GameObject>(address, loadRequest);
-            loadRequest.OnLoadSuccess((loaded) =>
-            {
-                var go = GameObject.Instantiate(loaded);
-                var autoClean = go.AddComponent<ABGameObjectSelfCleanup>();
-                autoClean.Set(_assetsBundleManager, address);
-                onSuccess?.Invoke(go);
-            });
-            loadRequest.OnLoadFailed(() =>
-            {
-                onFail?.Invoke();
-            });
+            AsyncLoadNInstantiate(address, null, onSuccess, onFail);
         }
 
         public void AsyncLoadNInstantiate(string address, Transform parent, OnLoadSuccess<GameObject> onSuccess, OnLoadFailed onFail = null)
@@ -358,7 +302,7 @@ namespace PowerCellStudio
             {
                 EditorSimulateLoad<GameObject>(address, Time.unscaledDeltaTime * Random.Range(1,5), (loaded) =>
                 {
-                    var go = GameObject.Instantiate(loaded, parent);
+                    var go = parent ? GameObject.Instantiate(loaded, parent) : GameObject.Instantiate(loaded);
                     var autoClean = go.AddComponent<ABGameObjectSelfCleanup>();
                     autoClean.Set(_assetsBundleManager, address);
                     onSuccess?.Invoke(go);
@@ -370,7 +314,7 @@ namespace PowerCellStudio
             _assetsBundleManager.LoadAssetAsync<GameObject>(address, loadRequest);
             loadRequest.OnLoadSuccess((loaded) =>
             {
-                var go = GameObject.Instantiate(loaded, parent);
+                var go = parent ? GameObject.Instantiate(loaded, parent) : GameObject.Instantiate(loaded);
                 var autoClean = go.AddComponent<ABGameObjectSelfCleanup>();
                 autoClean.Set(_assetsBundleManager, address);
                 onSuccess?.Invoke(go);
