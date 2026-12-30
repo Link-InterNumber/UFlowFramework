@@ -61,7 +61,7 @@ namespace PowerCellStudio.Tests
         {
             var asset = Track(new Texture2D(1, 1));
             var cache = new LoadedCache<Object>();
-            cache.AddCache("asset", asset);
+            cache.AddCache("asset", asset, 0);
             Assert.That(cache.IsLoaded("asset"), Is.True);
             Assert.That(cache.GetRefCount("asset"), Is.EqualTo(0));
 
